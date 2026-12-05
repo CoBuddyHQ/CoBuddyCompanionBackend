@@ -120,3 +120,34 @@ describe('RequestsService internal booking contract', () => {
     expect(tx.notification.create).not.toHaveBeenCalled();
   });
 });
+
+describe('RequestsService payment status sync', () => {
+  it('updates paymentStatus, notifies companion once on paid, and emits gateway events', async () => {
+    const gateway = { emitBookingUpdated: jest.fn(), emitSessionUpdated: jest.fn() };
+    const prisma = {
+      bookingRequest: {
+        findUnique: jest.fn()
+          .mockResolvedValueOnce({ id: 'booking-1', companionId: 'comp-1', status: 'accepted', paymentStatus: 'pending', estimatedEarning: 1200 })
+          .mockResolvedValueOnce({ id: 'booking-1', companionId: 'comp-1', status: 'accepted', paymentStatus: 'paid', estimatedEarning: 1200 }),
+        update: jest.fn().mockResolvedValue({
+          id: 'booking-1',
+          companionId: 'comp-1',
+          status: 'accepted',
+          paymentStatus: 'paid',
+          estimatedEarning: 1200,
+        }),
+      },
+      notification: { create: jest.fn().mockResolvedValue({}) },
+    };
+
+    const service = new RequestsService(prisma as any, gateway as any, {} as any);
+    const first = await service.syncPaymentStatus('booking-1', 'paid');
+    expect(first).toEqual({ success: true, updated: true, bookingId: 'booking-1', paymentStatus: 'paid' });
+    expect(prisma.notification.create).toHaveBeenCalledTimes(1);
+    expect(gateway.emitBookingUpdated).toHaveBeenCalledWith('comp-1', { requestId: 'booking-1', paymentStatus: 'paid' });
+
+    const second = await service.syncPaymentStatus('booking-1', 'paid');
+    expect(second).toEqual({ success: true, updated: true, bookingId: 'booking-1', paymentStatus: 'paid' });
+    expect(prisma.notification.create).toHaveBeenCalledTimes(1);
+  });
+});

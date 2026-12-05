@@ -146,3 +146,8 @@ export class RespondInternalCounterOfferDto {
   @IsIn(['accept', 'decline'])
   action!: 'accept' | 'decline';
 }
+
+export class SyncInternalPaymentStatusDto {
+  @IsIn(['pending', 'paid', 'failed', 'refunded'])
+  paymentStatus!: 'pending' | 'paid' | 'failed' | 'refunded';
+}

@@ -139,6 +139,7 @@ export class SessionsService {
         companionId,
         status: { in: ['upcoming', 'pre_arrival', 'checked_in', 'active', 'extending'] },
       },
+      include: { request: { select: { paymentStatus: true } } },
       orderBy: { scheduledStart: 'asc' },
     });
     return sessions.map(s => this.toSessionResponse(s));
@@ -152,6 +153,7 @@ export class SessionsService {
           companionId,
           status: { in: ['completed', 'cancelled', 'no_show', 'disputed'] },
         },
+        include: { request: { select: { paymentStatus: true } } },
         orderBy: { scheduledStart: 'desc' },
         skip: (page - 1) * limit,
         take: limit,
@@ -176,6 +178,7 @@ export class SessionsService {
   async getSession(companionId: string, sessionId: string) {
     const session = await this.prisma.session.findFirst({
       where: { id: sessionId, companionId },
+      include: { request: { select: { paymentStatus: true } } },
     });
     if (!session) throw new NotFoundException('Session not found');
     return this.toSessionResponse(session);
@@ -254,9 +257,8 @@ export class SessionsService {
 
     const cleanInput = typeof passCode === 'string' ? passCode.trim() : '';
     const cleanSessionPass = (session.sessionPassCode || '').trim();
-    const isDevBypass = process.env.NODE_ENV !== 'production' && (cleanInput === '0000' || cleanInput === '1234');
 
-    if (!isDevBypass && (!cleanSessionPass || cleanInput !== cleanSessionPass)) {
+    if (!cleanSessionPass || cleanInput !== cleanSessionPass) {
       throw new BadRequestException('Invalid session pass code');
     }
 
@@ -861,6 +863,7 @@ export class SessionsService {
       bonusEarning: Number(session.bonusEarning),
       estimatedTotal: Number(session.estimatedTotal),
       confirmedEarning: session.confirmedEarning ? Number(session.confirmedEarning) : null,
+      paymentStatus: session.request?.paymentStatus ?? 'pending',
       checkInTime: session.checkInTime?.toISOString() ?? null,
       checkOutTime: session.checkOutTime?.toISOString() ?? null,
       completedAt: session.completedAt?.toISOString() ?? null,

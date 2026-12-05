@@ -47,6 +47,7 @@ export class RequestsService {
       language: r.language,
       estimatedEarning: Number(r.estimatedEarning),
       matchScore: r.matchScore,
+      paymentStatus: r.paymentStatus ?? 'pending',
       expiresAt: r.expiresAt.toISOString(),
       customerNote: r.customerNote ?? null,
       receivedAt: r.receivedAt.toISOString(),
@@ -160,10 +161,8 @@ export class RequestsService {
     const proposedEnd = new Date(dto.proposedEnd);
     const expiresAt = new Date(dto.expiresAt);
     const now = new Date();
-    const isDev = process.env.NODE_ENV !== 'production';
-    const minAllowedStart = isDev ? new Date(now.getTime() - 24 * 60 * 60 * 1000) : now;
     if (!Number.isFinite(proposedStart.getTime()) || !Number.isFinite(proposedEnd.getTime()) ||
-        proposedStart <= minAllowedStart || proposedEnd <= proposedStart) {
+        proposedStart <= now || proposedEnd <= proposedStart) {
       throw new BadRequestException('A valid booking time range is required.');
     }
     if (!Number.isFinite(expiresAt.getTime()) || expiresAt <= now) {
@@ -351,6 +350,52 @@ export class RequestsService {
       data: { requestId: updated.id },
     });
     return { success: true, request: this.toRequestResponse(updated) };
+  }
+
+  async syncPaymentStatus(
+    bookingId: string,
+    paymentStatus: 'pending' | 'paid' | 'failed' | 'refunded',
+  ) {
+    const existing = await this.prisma.bookingRequest.findUnique({
+      where: { id: bookingId },
+    });
+    if (!existing) {
+      return { success: true, updated: false, bookingId };
+    }
+
+    const updated = await this.prisma.bookingRequest.update({
+      where: { id: bookingId },
+      data: { paymentStatus },
+    });
+
+    if (paymentStatus === 'paid' && existing.paymentStatus !== 'paid') {
+      await this.prisma.notification.create({
+        data: {
+          companionId: updated.companionId,
+          type: 'payout',
+          title: 'Customer Payment Confirmed',
+          body: `Payment of ₹${Number(updated.estimatedEarning).toLocaleString('en-IN')} has been confirmed for your upcoming meetup.`,
+          data: JSON.stringify({ requestId: bookingId, paymentStatus }),
+          isRead: false,
+        },
+      }).catch(() => {});
+    }
+
+    this.notificationsGateway?.emitBookingUpdated?.(updated.companionId, {
+      requestId: bookingId,
+      paymentStatus,
+    });
+    this.notificationsGateway?.emitSessionUpdated?.(updated.companionId, {
+      sessionId: bookingId,
+      status: updated.status,
+    });
+
+    return {
+      success: true,
+      updated: true,
+      bookingId,
+      paymentStatus: updated.paymentStatus,
+    };
   }
 
   async respondToCustomerCounterOffer(bookingId: string, action: 'accept' | 'decline') {

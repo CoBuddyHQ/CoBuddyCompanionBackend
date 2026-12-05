@@ -190,15 +190,23 @@ export class EarningsService {
 
       if (!companion) throw new NotFoundException('Companion not found.');
 
-      const bankAccount = (kyc as any)?.bankAccount;
-      const maskedBank = bankAccount && bankAccount.length >= 4
-        ? `•••• ${bankAccount.slice(-4)}`
-        : '•••• 4321';
+      const maskedBank = kyc?.maskedBankAccount?.trim() || 'Bank account on file';
+
+      const hasRazorpayX = Boolean(
+        process.env.RAZORPAY_KEY_ID &&
+        process.env.RAZORPAY_KEY_SECRET &&
+        process.env.RAZORPAY_ACCOUNT_NUMBER &&
+        kyc?.razorpayFundAccountId &&
+        kyc?.bankVerified,
+      );
 
       const isProduction = process.env.NODE_ENV === 'production';
-      // In production, payouts must enter 'requested' queue until verified by banking/RazorpayX provider.
-      // Only mock development environments auto-complete payouts.
-      const initialStatus = isProduction ? 'requested' : (process.env.AUTO_COMPLETE_PAYOUTS === 'false' ? 'requested' : 'completed');
+      // In production (or when RazorpayX is configured), payouts enter 'requested' queue until settled by gateway/webhook.
+      // Only mock development environments without a gateway auto-complete payouts unless AUTO_COMPLETE_PAYOUTS=false.
+      const initialStatus =
+        isProduction || hasRazorpayX || process.env.AUTO_COMPLETE_PAYOUTS === 'false'
+          ? 'requested'
+          : 'completed';
       const utrNumber = initialStatus === 'completed'
         ? `UTR${Date.now()}${Math.floor(100 + Math.random() * 900)}`
         : null;
@@ -229,9 +237,29 @@ export class EarningsService {
         },
       });
 
-      this.logger.log(`Payout request of ₹${amount} recorded for companion ${companionId} (status: ${initialStatus}, UTR: ${utrNumber || 'PENDING_TRANSFER'})`);
+      return { payout, kyc, hasRazorpayX };
+    }).then(async ({ payout, kyc, hasRazorpayX }) => {
+      if (hasRazorpayX && kyc?.razorpayFundAccountId) {
+        try {
+          await this.paymentsService.initiateCompanionPayout({
+            companionId,
+            amountINR: amount,
+            bankName: kyc.bankName || 'Bank Account',
+            accountNumber: '',
+            ifscCode: kyc.bankIfsc || '',
+            accountName: kyc.bankHolderName || 'Companion',
+            payoutRecordId: payout.id,
+          });
+        } catch (err: any) {
+          this.logger.warn(`Gateway payout dispatch deferred for ${payout.id}: ${err?.message || err}`);
+        }
+      }
 
-      return this.toPayoutResponse(payout);
+      const fresh = await this.prisma.payoutRecord.findUnique({ where: { id: payout.id } });
+      this.logger.log(
+        `Payout request of ₹${amount} recorded for companion ${companionId} (status: ${(fresh || payout).status}, UTR: ${(fresh || payout).utrNumber || 'PENDING_TRANSFER'})`,
+      );
+      return this.toPayoutResponse(fresh || payout);
     });
   }
 

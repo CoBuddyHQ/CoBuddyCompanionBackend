@@ -14,6 +14,7 @@ import {
   CreateInternalBookingRequestDto,
   ModifyInternalBookingRequestDto,
   RespondInternalCounterOfferDto,
+  SyncInternalPaymentStatusDto,
 } from './dto/internal-booking-request.dto';
 import { InternalServiceGuard } from '../../common/guards/internal-service.guard';
 
@@ -69,5 +70,16 @@ export class InternalRequestsController {
     @Body() dto: RespondInternalCounterOfferDto,
   ) {
     return this.requestsService.respondToCustomerCounterOffer(bookingId, dto.action);
+  }
+
+  @Post(':bookingId/payment-status')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Synchronize customer payment status to companion booking request' })
+  @ApiHeader({ name: 'X-Internal-Service-Key', required: true })
+  async syncPaymentStatus(
+    @Param('bookingId') bookingId: string,
+    @Body() dto: SyncInternalPaymentStatusDto,
+  ) {
+    return this.requestsService.syncPaymentStatus(bookingId, dto.paymentStatus);
   }
 }

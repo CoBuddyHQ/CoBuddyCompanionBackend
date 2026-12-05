@@ -297,8 +297,37 @@ export class PaymentsService {
       // Refund processed — deduct from companion earnings if applicable
       case 'refund.processed': {
         const refund = event.payload.refund.entity;
-        this.logger.log(`Refund processed: ${refund.id} — ₹${refund.amount / 100}`);
-        // TODO: if refund is for companion cancellation, create a deduction transaction
+        const refundAmountINR = Number(refund.amount || 0) / 100;
+        this.logger.log(`Refund processed: ${refund.id} — ₹${refundAmountINR}`);
+        const requestId = refund.notes?.requestId || refund.notes?.bookingId;
+        if (requestId && refundAmountINR > 0) {
+          const session = await this.prisma.session.findUnique({
+            where: { requestId },
+            select: { id: true, companionId: true, cancelledBy: true },
+          });
+          if (session && session.cancelledBy === 'companion') {
+            const existingDeduction = await this.prisma.earningsTransaction.findFirst({
+              where: { sessionId: session.id, type: 'refund_deduction' },
+            });
+            if (!existingDeduction) {
+              await this.prisma.earningsTransaction.create({
+                data: {
+                  companionId: session.companionId,
+                  sessionId: session.id,
+                  type: 'refund_deduction',
+                  status: 'approved',
+                  amount: -refundAmountINR,
+                  description: `Refund deduction for cancelled session (${refund.id})`,
+                  payoutEligibleAt: new Date(),
+                },
+              });
+            }
+          }
+          await this.prisma.bookingRequest.updateMany({
+            where: { id: requestId },
+            data: { paymentStatus: 'refunded' },
+          });
+        }
         break;
       }
 
