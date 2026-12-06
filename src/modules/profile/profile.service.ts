@@ -1,6 +1,7 @@
-import { Injectable, NotFoundException, BadRequestException, Logger } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, Logger, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { ProgressEngineService } from '../kyc/progress-engine.service';
+import { MasterDataService } from '../master-data/master-data.service';
 import { Category } from '@prisma/client';
 import {
   UpdateBasicProfileDto,
@@ -44,7 +45,11 @@ function mapToCategoryEnum(catStr: string): Category {
 export class ProfileService {
   private readonly logger = new Logger(ProfileService.name);
 
-  constructor(private prisma: PrismaService, private progressEngine: ProgressEngineService) {}
+  constructor(
+    private prisma: PrismaService,
+    private progressEngine: ProgressEngineService,
+    @Optional() private readonly masterData?: MasterDataService,
+  ) {}
 
   // ─── Update Work Preference ────────────────────────────────────────────────
   async updateWorkPreference(companionId: string, dto: UpdateWorkPreferenceDto) {
@@ -165,8 +170,13 @@ export class ProfileService {
         });
 
         if (dto.categories.length > 0) {
+          const bundle = await this.masterData?.getBundle?.().catch(() => null);
           const uniqueCategories = Array.from(
-            new Set(dto.categories.map((c: any) => mapToCategoryEnum(c)))
+            new Set(
+              dto.categories
+                .map((c: any) => MasterDataService.resolveCategoryEnum(c, bundle?.interests))
+                .filter(Boolean) as Category[],
+            ),
           );
           // Insert new categories
           await tx.companionCategory.createMany({
@@ -364,8 +374,21 @@ export class ProfileService {
   async updateCategories(companionId: string, dto: UpdateCategoriesDto) {
     if (!dto.categories?.length) throw new BadRequestException('At least one category required');
 
+    const bundle = await this.masterData?.getBundle?.().catch(() => null);
+    const catLimits = bundle?.systemConfig?.companionCategorySelectionLimits;
+    if (catLimits?.min && dto.categories.length < Number(catLimits.min)) {
+      throw new BadRequestException(`Select at least ${catLimits.min} categories.`);
+    }
+    if (catLimits?.max && dto.categories.length > Number(catLimits.max)) {
+      throw new BadRequestException(`Select at most ${catLimits.max} categories.`);
+    }
+
     const uniqueCategories = Array.from(
-      new Set(dto.categories.map(cat => mapToCategoryEnum(cat)))
+      new Set(
+        dto.categories
+          .map((cat) => MasterDataService.resolveCategoryEnum(cat, bundle?.interests))
+          .filter(Boolean) as Category[],
+      ),
     );
 
     await this.prisma.$transaction(async (tx) => {
@@ -419,6 +442,13 @@ export class ProfileService {
   // ── PUT /companion/profile/service-areas ──────────────────────────────────
 
   async updateServiceAreas(companionId: string, dto: UpdateServiceAreasDto) {
+    const bundle = await this.masterData?.getBundle?.().catch(() => null);
+    const areaLimits = bundle?.systemConfig?.companionServiceAreaLimits;
+    const requestedAreas = (dto as any).broadAreas ?? dto.serviceAreas;
+    if (Array.isArray(requestedAreas) && areaLimits?.max && requestedAreas.length > Number(areaLimits.max)) {
+      throw new BadRequestException(`Select at most ${areaLimits.max} service areas.`);
+    }
+
     await this.prisma.$transaction(async (tx) => {
       if (dto.city !== undefined || dto.willingToTravel !== undefined) {
         const updateData: any = {};
@@ -457,6 +487,18 @@ export class ProfileService {
   // ── PUT /companion/profile/pricing ────────────────────────────────────────
 
   async updatePricing(companionId: string, dto: UpdatePricingDto) {
+    const bundle = await this.masterData?.getBundle?.().catch(() => null);
+    const rateLimits = bundle?.systemConfig?.pricing?.baseHourlyRateLimit;
+    if (dto.hourlyRate !== undefined && rateLimits) {
+      const rate = Number(dto.hourlyRate);
+      if (Number.isFinite(Number(rateLimits.min)) && rate < Number(rateLimits.min)) {
+        throw new BadRequestException(`Hourly rate must be at least ₹${rateLimits.min}.`);
+      }
+      if (Number.isFinite(Number(rateLimits.max)) && rate > Number(rateLimits.max)) {
+        throw new BadRequestException(`Hourly rate cannot exceed ₹${rateLimits.max}.`);
+      }
+    }
+
     const data: any = {};
     if (dto.hourlyRate !== undefined) data.hourlyRate = dto.hourlyRate;
     if (dto.sessionDuration !== undefined) {
@@ -671,66 +713,8 @@ export class ProfileService {
       where.city = { contains: query.city.trim(), mode: 'insensitive' };
     }
     if (query.category && query.category.trim()) {
-      const lower = query.category.toLowerCase().trim().replace(/[\s\-_]+/g, '_');
-      const mapping: Record<string, string> = {
-        cafe_conversation: 'cafe_conversation',
-        cafe: 'cafe_conversation',
-        coffee: 'cafe_conversation',
-        coffee_meetups: 'cafe_conversation',
-        cafe_hopping: 'cafe_conversation',
-        'int_3': 'cafe_conversation',
-        'int-3': 'cafe_conversation',
-        city_walk: 'city_walk',
-        city_walks: 'city_walk',
-        city: 'city_walk',
-        'int_7': 'city_walk',
-        'int-7': 'city_walk',
-        art_culture: 'art_culture',
-        art: 'art_culture',
-        art_galleries: 'art_culture',
-        museums: 'art_culture',
-        'int_2': 'art_culture',
-        'int-2': 'art_culture',
-        food_experience: 'food_experience',
-        food: 'food_experience',
-        food_tastings: 'food_experience',
-        dining: 'food_experience',
-        italian_cuisine: 'food_experience',
-        'int_1': 'food_experience',
-        'int-1': 'food_experience',
-        shopping_assistance: 'shopping_assistance',
-        shopping: 'shopping_assistance',
-        shopping_lifestyle: 'shopping_assistance',
-        'int_10': 'shopping_assistance',
-        'int-10': 'shopping_assistance',
-        events: 'events',
-        live_music: 'events',
-        concerts: 'events',
-        nightlife: 'events',
-        'int_5': 'events',
-        'int-5': 'events',
-        'int_8': 'events',
-        'int-8': 'events',
-        bookstore: 'bookstore',
-        bookstores: 'bookstore',
-        study: 'bookstore',
-        study_buddy: 'bookstore',
-        'int_9': 'bookstore',
-        'int-9': 'bookstore',
-        wellness_walk: 'wellness_walk',
-        fitness: 'wellness_walk',
-        workout: 'wellness_walk',
-        parks: 'wellness_walk',
-        'int_6': 'wellness_walk',
-        'int-6': 'wellness_walk',
-        movies: 'movies',
-        movie: 'movies',
-        cinema: 'movies',
-        movie_buffs: 'movies',
-        'int_4': 'movies',
-        'int-4': 'movies',
-      };
-      const cat = mapping[lower] || mapping[query.category.toLowerCase().trim()];
+      const bundle = await this.masterData?.getBundle?.().catch(() => null);
+      const cat = MasterDataService.resolveCategoryEnum(query.category, bundle?.interests, false);
       if (cat) {
         where.categories = {
           some: {

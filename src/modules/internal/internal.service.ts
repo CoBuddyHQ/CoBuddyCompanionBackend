@@ -1,8 +1,9 @@
-import { Injectable, NotFoundException, Logger, BadRequestException, ServiceUnavailableException, Inject, forwardRef } from '@nestjs/common';
+import { Injectable, NotFoundException, Logger, BadRequestException, ServiceUnavailableException, Inject, forwardRef, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { InternalCompanionQueryDto } from './dto/internal.dto';
 import { NotificationsGateway } from '../notifications/notifications.gateway';
 import { SessionGateway } from '../sessions/session.gateway';
+import { MasterDataService } from '../master-data/master-data.service';
 
 @Injectable()
 export class InternalService {
@@ -13,6 +14,7 @@ export class InternalService {
     private notificationsGateway: NotificationsGateway,
     @Inject(forwardRef(() => SessionGateway))
     private sessionGateway?: SessionGateway,
+    @Optional() private readonly masterData?: MasterDataService,
   ) {}
 
   private normalizeCategory(raw: string): any {
@@ -129,7 +131,8 @@ export class InternalService {
       whereClause.isOnline = true;
     }
     if (query.category) {
-      const normalized = this.normalizeCategory(query.category);
+      const bundle = await this.masterData?.getBundle?.().catch(() => null);
+      const normalized = MasterDataService.resolveCategoryEnum(query.category, bundle?.interests, false);
       if (normalized) {
         whereClause.categories = {
           some: {

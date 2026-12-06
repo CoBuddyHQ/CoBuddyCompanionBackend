@@ -4,9 +4,10 @@ import { PublicCompanionController } from './public-companion.controller';
 import { ProfileService } from './profile.service';
 import { KycModule } from '../kyc/kyc.module';
 import { InternalModule } from '../internal/internal.module';
+import { MasterDataModule } from '../master-data/master-data.module';
 
 @Module({
-  imports: [KycModule, InternalModule],
+  imports: [KycModule, InternalModule, MasterDataModule],
   controllers: [ProfileController, PublicCompanionController],
   providers: [ProfileService],
   exports: [ProfileService],

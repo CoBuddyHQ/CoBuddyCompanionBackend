@@ -1,6 +1,7 @@
-import { Injectable, NotFoundException, BadRequestException, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, Logger, ServiceUnavailableException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { PaymentsService } from '../payments/payments.service';
+import { MasterDataService } from '../master-data/master-data.service';
 
 @Injectable()
 export class EarningsService {
@@ -8,6 +9,7 @@ export class EarningsService {
   constructor(
     private prisma: PrismaService,
     private paymentsService: PaymentsService,
+    @Optional() private readonly masterData?: MasterDataService,
   ) {}
 
   /**
@@ -166,6 +168,16 @@ export class EarningsService {
   async requestPayout(companionId: string, amount: number) {
     if (!amount || amount <= 0) {
       throw new BadRequestException('Requested payout amount must be greater than zero.');
+    }
+
+    const bundle = await this.masterData?.getBundle?.().catch(() => null);
+    const minPayout = Number(
+      bundle?.systemConfig?.commission?.minimumPayoutThreshold ??
+        bundle?.systemConfig?.commission?.minimumWithdrawalAmount ??
+        0,
+    );
+    if (Number.isFinite(minPayout) && minPayout > 0 && amount < minPayout) {
+      throw new BadRequestException(`Minimum payout withdrawal amount is ₹${minPayout}.`);
     }
 
     // Auto-clear eligible pending earnings before checking balance
@@ -362,19 +374,29 @@ export class EarningsService {
     const dayEnd = new Date(target);
     dayEnd.setHours(23, 59, 59, 999);
 
-    const txs = await this.prisma.earningsTransaction.findMany({
-      where: {
-        companionId,
-        createdAt: { gte: dayStart, lte: dayEnd },
-        status: { not: 'on_hold' },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+    const [txs, bundle] = await Promise.all([
+      this.prisma.earningsTransaction.findMany({
+        where: {
+          companionId,
+          createdAt: { gte: dayStart, lte: dayEnd },
+          status: { not: 'on_hold' },
+        },
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.masterData?.getBundle?.().catch(() => null) ?? Promise.resolve(null),
+    ]);
+
+    const feePct = Number(
+      bundle?.systemConfig?.commission?.platformFeePercentage ??
+        bundle?.defaults?.platformFeePercent ??
+        20,
+    );
+    const feeFraction = Number.isFinite(feePct) && feePct >= 0 ? feePct / 100 : 0.2;
 
     const netEarnings = txs.reduce((s, t) => s + Number(t.amount), 0);
     const platformFee = txs
       .filter((t) => t.type === 'session_earning')
-      .reduce((s, t) => s + Math.round(Number(t.amount) * 0.10), 0);
+      .reduce((s, t) => s + Math.round(Number(t.amount) * feeFraction), 0);
 
     return {
       date: dayStart.toISOString().split('T')[0],
@@ -441,7 +463,7 @@ export class EarningsService {
 
   async getInvoiceDetail(companionId: string, invoiceId: string) {
     const sessionIdPrefix = invoiceId.replace('INV-', '').toLowerCase();
-    const [session, companion] = await Promise.all([
+    const [session, companion, bundle] = await Promise.all([
       this.prisma.session.findFirst({
         where: { companionId, status: 'completed', id: { startsWith: sessionIdPrefix } },
       }),
@@ -449,22 +471,34 @@ export class EarningsService {
         where: { id: companionId },
         select: { id: true, kyc: { select: { maskedPan: true } } },
       }),
+      this.masterData?.getBundle?.().catch(() => null) ?? Promise.resolve(null),
     ]);
     if (!session) throw new NotFoundException('Invoice not found');
 
+    const feePct = Number(
+      bundle?.systemConfig?.commission?.platformFeePercentage ??
+        bundle?.defaults?.platformFeePercent ??
+        20,
+    );
+    const taxPct = Number(bundle?.systemConfig?.commission?.taxPercentage ?? 18);
+    const feeFraction = Number.isFinite(feePct) && feePct >= 0 ? feePct / 100 : 0.2;
+    const taxFraction = Number.isFinite(taxPct) && taxPct >= 0 ? taxPct / 100 : 0.18;
+
     const baseAmount = Number(session.confirmedEarning ?? session.estimatedTotal);
-    const platformFee = Math.round(baseAmount * 0.20);  // 20% — matches TaxInvoiceDetailsScreen
-    const gst = Math.round(platformFee * 0.18);          // 18% on fee — shown as "GST (18% on fee)"
+    const platformFee = Math.round(baseAmount * feeFraction);
+    const gst = Math.round(platformFee * taxFraction);
     const netPayout = baseAmount - platformFee - gst;
 
     return {
       invoiceId,
       sessionId: session.id,
       date: session.completedAt?.toISOString(),
-      // Breakdown matching TaxInvoiceDetailsScreen LINE_ITEMS exactly
+      // Breakdown matching TaxInvoiceDetailsScreen LINE_ITEMS
       baseAmount,
       platformFee,
+      platformFeePercentage: feePct,
       gst,
+      taxPercentage: taxPct,
       netPayout,
       // Parties section
       billedTo: 'CoBuddy Technologies Pvt Ltd',

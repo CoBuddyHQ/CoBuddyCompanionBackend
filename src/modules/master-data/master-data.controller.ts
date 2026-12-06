@@ -27,3 +27,16 @@ export class PublicMasterDataController {
     return this.masterDataService.getBundle(refresh === 'true' || refresh === '1');
   }
 }
+
+@ApiTags('Companion Config')
+@Controller('companion/config')
+export class CompanionConfigController {
+  constructor(private readonly masterDataService: MasterDataService) {}
+
+  @Get()
+  @ApiOperation({ summary: 'Get live companion remote config and Admin master data' })
+  @ApiResponse({ status: 200, description: 'Companion configuration returned successfully' })
+  async getConfig(@Query('refresh') refresh?: string) {
+    return this.masterDataService.getCompanionConfig(refresh === 'true' || refresh === '1');
+  }
+}
