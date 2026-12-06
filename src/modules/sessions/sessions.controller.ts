@@ -6,7 +6,7 @@ import { SessionsService } from './sessions.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CurrentCompanion } from '../../common/decorators/current-companion.decorator';
 import { JwtPayload } from '../auth/strategies/jwt.strategy';
-import { IsString, IsOptional, IsNumber, Min, Max, IsInt, IsArray } from 'class-validator';
+import { IsString, IsOptional, IsNumber, Min, Max, IsInt, IsArray, IsBoolean } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 
@@ -52,9 +52,15 @@ class CancelSessionDto {
 }
 
 class SessionNotesDto {
-  @ApiProperty()
+  @ApiPropertyOptional()
+  @IsOptional()
   @IsString()
-  notes: string;
+  notes?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsBoolean()
+  isPrivate?: boolean;
 
   @ApiPropertyOptional()
   @IsOptional()
@@ -86,6 +92,10 @@ class RateCustomerDto {
   @IsOptional() @IsArray()
   @IsString({ each: true })
   highlights?: string[];
+
+  @ApiPropertyOptional()
+  @IsOptional() @IsBoolean()
+  isPublic?: boolean;
 }
 
 @ApiTags('Sessions')

@@ -485,14 +485,14 @@ export class SessionsService {
   }
 
   // ── POST /companion/sessions/:sessionId/notes ─────────────────────────────
-  async saveNotes(companionId: string, sessionId: string, notes: string, mood?: string, tags?: string[]) {
+  async saveNotes(companionId: string, sessionId: string, notes: string = '', mood?: string, tags?: string[]) {
     await this.findSessionOrThrow(companionId, sessionId);
 
-    let finalNotes = notes;
+    let finalNotes = (notes ?? '').trim();
     if (mood || (tags && tags.length > 0)) {
       const moodStr = mood ? `[Mood: ${mood}] ` : '';
       const tagsStr = tags && tags.length > 0 ? `[Tags: ${tags.join(', ')}]\n` : '';
-      finalNotes = `${moodStr}${tagsStr}${notes}`;
+      finalNotes = `${moodStr}${tagsStr}${finalNotes}`.trim();
     }
 
     const updated = await this.prisma.session.update({

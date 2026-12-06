@@ -1,4 +1,5 @@
-import { ServiceUnavailableException } from '@nestjs/common';
+import { ServiceUnavailableException, ValidationPipe } from '@nestjs/common';
+import { SessionsController } from './sessions.controller';
 import { SessionsService } from './sessions.service';
 
 describe('session pass ownership boundary', () => {
@@ -118,5 +119,47 @@ describe('extension approval and payment boundary', () => {
     expect(prisma.session.findFirst).not.toHaveBeenCalled();
     expect(prisma.session.update).not.toHaveBeenCalled();
     expect(prisma.earningsTransaction.create).not.toHaveBeenCalled();
+  });
+});
+
+describe('session feedback & notes DTO validation', () => {
+  const pipe = new ValidationPipe({
+    whitelist: true,
+    forbidNonWhitelisted: true,
+    transform: true,
+  });
+
+  const getBodyMetaType = (method: keyof SessionsController, paramIndex: number) => {
+    const types = Reflect.getMetadata('design:paramtypes', SessionsController.prototype, method);
+    return { type: 'body' as const, metatype: types?.[paramIndex] };
+  };
+
+  it('accepts rateCustomer payloads with highlights, comment, and isPublic flag', async () => {
+    const meta = getBodyMetaType('rateCustomer', 2);
+    await expect(
+      pipe.transform(
+        { rating: 5, highlights: ['Punctual', 'Respectful'], comment: 'Great meetup', isPublic: false },
+        meta,
+      ),
+    ).resolves.toMatchObject({
+      rating: 5,
+      highlights: ['Punctual', 'Respectful'],
+      comment: 'Great meetup',
+      isPublic: false,
+    });
+  });
+
+  it('accepts saveNotes payloads with isPrivate flag and mood/tags even when notes is omitted', async () => {
+    const meta = getBodyMetaType('saveNotes', 2);
+    await expect(
+      pipe.transform(
+        { isPrivate: true, mood: '😊', tags: ['Great customer'] },
+        meta,
+      ),
+    ).resolves.toMatchObject({
+      isPrivate: true,
+      mood: '😊',
+      tags: ['Great customer'],
+    });
   });
 });
