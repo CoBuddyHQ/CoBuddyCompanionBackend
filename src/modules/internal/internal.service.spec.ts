@@ -24,7 +24,31 @@ describe('InternalService public profile contract', () => {
     expect(publicProfile.hourlyRate).toBeNull();
     expect(publicProfile.city).toBeNull();
     expect(publicProfile.isAvailable).toBe(false);
+    expect(publicProfile.isOnline).toBe(false);
     expect(publicProfile.rating).toBe(0);
+  });
+
+  it('exposes a companion who went live via availability as online', () => {
+    const service = new InternalService({} as any, {} as any);
+    const publicProfile = (service as any).sanitizeCompanionPublic({
+      id: 'companion-1',
+      displayName: 'Live Companion',
+      hourlyRate: 749,
+      city: 'Mumbai',
+      rating: 5,
+      totalReviews: 1,
+      totalSessions: 1,
+      isAvailable: true,
+      isOnline: false,
+      weeklySchedules: [],
+      serviceAreas: [],
+      categories: [],
+      languages: [],
+      galleryPhotos: [],
+    });
+
+    expect(publicProfile.isAvailable).toBe(true);
+    expect(publicProfile.isOnline).toBe(true);
   });
 
 });

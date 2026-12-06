@@ -92,6 +92,13 @@ export class RequestsService {
       orderBy = { estimatedEarning: 'desc' };
     }
 
+    // Auto-expire overdue pending requests before reading inbox
+    const now = new Date();
+    await this.prisma.bookingRequest.updateMany({
+      where: { companionId, status: 'pending', expiresAt: { lt: now } },
+      data: { status: 'expired' },
+    });
+
     const [requests, total] = await Promise.all([
       this.prisma.bookingRequest.findMany({
         where,
@@ -101,13 +108,6 @@ export class RequestsService {
       }),
       this.prisma.bookingRequest.count({ where }),
     ]);
-
-    // Auto-expire overdue requests (only for pending)
-    const now = new Date();
-    await this.prisma.bookingRequest.updateMany({
-      where: { companionId, status: 'pending', expiresAt: { lt: now } },
-      data: { status: 'expired' },
-    });
 
     const unreadCount = await this.prisma.bookingRequest.count({
       where: { companionId, status: 'pending' },

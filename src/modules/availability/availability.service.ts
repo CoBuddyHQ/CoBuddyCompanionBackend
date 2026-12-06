@@ -66,11 +66,16 @@ export class AvailabilityService {
 
   // ── PUT /companion/availability/live — Endpoints.AVAILABILITY.SET_LIVE ────────
   async setLiveAvailable(companionId: string, isAvailable: boolean) {
+    const nextLive = Boolean(isAvailable);
     await this.prisma.companion.update({
       where: { id: companionId },
-      data: { isAvailable }
+      data: {
+        isAvailable: nextLive,
+        isOnline: nextLive,
+        ...(nextLive ? { lastActiveAt: new Date() } : {}),
+      },
     });
-    return { success: true, isAvailable };
+    return { success: true, isAvailable: nextLive, isOnline: nextLive };
   }
 
   // ── PUT /companion/availability/vacation — Endpoints.AVAILABILITY.VACATION ──────

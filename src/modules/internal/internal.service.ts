@@ -128,7 +128,7 @@ export class InternalService {
       whereClause.hourlyRate = { lte: Number(query.maxPrice) };
     }
     if (query.isOnline === true || query.isOnline === 'true') {
-      whereClause.isOnline = true;
+      whereClause.OR = [{ isOnline: true }, { isAvailable: true }];
     }
     if (query.category) {
       const bundle = await this.masterData?.getBundle?.().catch(() => null);
@@ -332,7 +332,7 @@ export class InternalService {
       totalReviews: c.totalReviews,
       totalSessions: c.totalSessions,
       isAvailable: c.isAvailable,
-      isOnline: c.isOnline,
+      isOnline: Boolean(c.isOnline || c.isAvailable),
       photoUrl: c.photoUrl || null,
       serviceAreas: (c.serviceAreas || []).map((sa: any) => ({
         id: sa.id,
