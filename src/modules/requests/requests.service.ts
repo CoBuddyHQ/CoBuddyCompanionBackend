@@ -398,6 +398,69 @@ export class RequestsService {
     };
   }
 
+  async cancelInternalBooking(bookingId: string, reason?: string) {
+    const cancelReason = reason?.trim() || 'Cancelled by customer';
+    const existing = await this.prisma.bookingRequest.findUnique({
+      where: { id: bookingId },
+    });
+    if (!existing) {
+      return { success: true, cancelled: false, bookingId };
+    }
+
+    if (['pending', 'counter_proposed', 'accepted'].includes(existing.status)) {
+      await this.prisma.bookingRequest.update({
+        where: { id: bookingId },
+        data: {
+          status: 'cancelled',
+          declineReason: cancelReason,
+          respondedAt: new Date(),
+        },
+      });
+    }
+
+    await this.prisma.session.updateMany({
+      where: {
+        requestId: bookingId,
+        status: { in: ['upcoming', 'pre_arrival', 'checked_in'] },
+      },
+      data: {
+        status: 'cancelled',
+        cancelReason: cancelReason,
+        cancelledBy: 'customer',
+      },
+    });
+
+    const notif = await this.prisma.notification.create({
+      data: {
+        companionId: existing.companionId,
+        type: 'request',
+        title: 'Booking Cancelled',
+        body: `Booking for ${existing.venueName || 'upcoming session'} was cancelled: ${cancelReason}`,
+        data: JSON.stringify({ requestId: bookingId, status: 'cancelled' }),
+        isRead: false,
+      },
+    }).catch(() => null);
+
+    this.notificationsGateway?.emitBookingUpdated?.(existing.companionId, {
+      requestId: bookingId,
+      status: 'cancelled',
+    });
+    this.notificationsGateway?.emitSessionUpdated?.(existing.companionId, {
+      sessionId: bookingId,
+      status: 'cancelled',
+    });
+    if (notif) {
+      this.notificationsGateway?.emitNotification?.(existing.companionId, notif);
+    }
+
+    return {
+      success: true,
+      cancelled: true,
+      bookingId,
+      status: 'cancelled',
+    };
+  }
+
   async respondToCustomerCounterOffer(bookingId: string, action: 'accept' | 'decline') {
     const request = await this.prisma.bookingRequest.findFirst({
       where: { id: bookingId, status: 'counter_proposed' },

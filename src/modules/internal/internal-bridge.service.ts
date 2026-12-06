@@ -262,4 +262,34 @@ export class InternalBridgeService {
       return false;
     }
   }
+
+  /**
+   * Syncs a companion dispute to Admin Backend.
+   */
+  async syncDisputeToAdmin(payload: {
+    bookingId: string;
+    raisedBy: 'COMPANION' | 'CUSTOMER';
+    reason?: string;
+    description: string;
+    evidenceUrls?: string[];
+  }): Promise<boolean> {
+    if (!this.internalSecret) return false;
+    const url = `${this.adminApiUrl}/api/internal/disputes/sync`;
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Internal-Service-Key': this.internalSecret,
+          'X-Correlation-Id': crypto.randomUUID(),
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(5000),
+      });
+      return res.ok;
+    } catch (e: any) {
+      this.logger.warn(`Failed to sync companion dispute to Admin: ${e.message}`);
+      return false;
+    }
+  }
 }

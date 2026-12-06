@@ -9,11 +9,19 @@ export class SupportService {
     private internalBridge: InternalBridgeService,
   ) {}
 
+  private mapTicketStatus(status: string): 'Open' | 'In Progress' | 'Resolved' | 'Closed' {
+    const s = String(status || '').toUpperCase();
+    if (s === 'IN_PROGRESS' || s === 'PENDING_USER' || s === 'ESCALATED') return 'In Progress';
+    if (s === 'RESOLVED') return 'Resolved';
+    if (s === 'CLOSED') return 'Closed';
+    return 'Open';
+  }
+
   async getTickets(companionId: string) {
     const tickets = await this.prisma.supportTicket.findMany({
       where: { companionId, category: { not: 'DISPUTE' } },
       orderBy: { createdAt: 'desc' },
-      include: { messages: true },
+      include: { messages: { orderBy: { createdAt: 'asc' } } },
     });
 
     const formattedTickets = tickets.map((t) => ({
@@ -22,7 +30,7 @@ export class SupportService {
       subject: t.subject,
       description: t.description,
       priority: t.priority,
-      status: t.status === 'OPEN' ? 'Open' : 'Closed',
+      status: this.mapTicketStatus(t.status),
       date: t.createdAt.toLocaleDateString(),
       messages: t.messages.map((m) => ({
         id: m.id,
@@ -41,7 +49,7 @@ export class SupportService {
   async getTicket(companionId: string, ticketId: string) {
     const t = await this.prisma.supportTicket.findFirst({
       where: { id: ticketId, companionId },
-      include: { messages: true },
+      include: { messages: { orderBy: { createdAt: 'asc' } } },
     });
     if (!t) throw new NotFoundException('Ticket not found');
 
@@ -51,7 +59,7 @@ export class SupportService {
       subject: t.subject,
       description: t.description,
       priority: t.priority,
-      status: t.status === 'OPEN' ? 'Open' : 'Closed',
+      status: this.mapTicketStatus(t.status),
       date: t.createdAt.toLocaleDateString(),
       messages: t.messages.map((m) => ({
         id: m.id,
@@ -122,7 +130,7 @@ export class SupportService {
         id: ticketId,
         companionId,
         category: { not: 'DISPUTE' },
-        status: 'OPEN',
+        status: { in: ['OPEN', 'IN_PROGRESS', 'PENDING_USER', 'ESCALATED'] },
       },
     });
     if (!ticket) throw new NotFoundException('Ticket not found');
@@ -220,6 +228,26 @@ export class SupportService {
         },
       },
     });
+    let bookingIdForAdmin = dto.sessionId;
+    if (dto.sessionId) {
+      const ses = await this.prisma.session.findFirst({
+        where: { OR: [{ id: dto.sessionId }, { requestId: dto.sessionId }] },
+        select: { requestId: true },
+      }).catch(() => null);
+      if (ses?.requestId) bookingIdForAdmin = ses.requestId;
+    }
+
+    if (bookingIdForAdmin) {
+      this.internalBridge
+        .syncDisputeToAdmin({
+          bookingId: bookingIdForAdmin,
+          raisedBy: 'COMPANION',
+          reason: dto.category || dto.reason || 'other',
+          description: dto.description,
+        })
+        .catch(() => {});
+    }
+
     return {
       disputeId: dispute.id,
       message: 'Dispute submitted and under review.',

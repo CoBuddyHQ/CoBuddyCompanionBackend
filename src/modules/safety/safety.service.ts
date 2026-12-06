@@ -57,6 +57,15 @@ export class SafetyService {
     const secret = process.env.INTERNAL_SERVICE_SECRET;
     let adminDispatched = false;
 
+    let resolvedBookingId = sessionId;
+    if (sessionId) {
+      const ses = await this.prisma.session.findFirst({
+        where: { OR: [{ id: sessionId }, { requestId: sessionId }] },
+        select: { requestId: true },
+      }).catch(() => null);
+      if (ses?.requestId) resolvedBookingId = ses.requestId;
+    }
+
     if (adminUrl && secret) {
       const abortController = new AbortController();
       const timeout = setTimeout(() => abortController.abort(), 5000);
@@ -73,7 +82,7 @@ export class SafetyService {
             alertRef: `SOS-COMP-${sos.id.slice(0, 8).toUpperCase()}`,
             userId: companionId,
             userType: 'COMPANION',
-            bookingId: sessionId ?? undefined,
+            bookingId: resolvedBookingId ?? undefined,
             lat,
             lng,
             status: 'active',
@@ -311,7 +320,54 @@ export class SafetyService {
         description: `[Category: ${category}] ${description}`,
       },
     });
+    this.syncReportToAdmin({
+      reporterId: companionId,
+      reportedUserId: customerId,
+      categoryCode: (category || 'SAFETY').toUpperCase(),
+      description,
+      sessionId,
+      reportRef: `REP-COMP-${report.id.slice(0, 8).toUpperCase()}`,
+    }).catch(() => {});
     return { reportId: report.id, message: 'Report submitted. Our safety team will review it within 1 hour.' };
+  }
+
+  private async syncReportToAdmin(payload: {
+    reporterId: string;
+    reportedUserId: string;
+    categoryCode: string;
+    description: string;
+    sessionId?: string;
+    reportRef: string;
+  }) {
+    const adminUrl = process.env.ADMIN_API_URL;
+    const secret = process.env.INTERNAL_SERVICE_SECRET;
+    if (!adminUrl || !secret || !payload.reportedUserId) return;
+    let bookingId = payload.sessionId;
+    if (payload.sessionId) {
+      const ses = await this.prisma.session.findFirst({
+        where: { OR: [{ id: payload.sessionId }, { requestId: payload.sessionId }] },
+        select: { requestId: true },
+      }).catch(() => null);
+      if (ses?.requestId) bookingId = ses.requestId;
+    }
+    await fetch(`${adminUrl.replace(/\/+$/, '')}/api/internal/reports/sync`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-internal-service-key': secret,
+      },
+      body: JSON.stringify({
+        reporterId: payload.reporterId,
+        reporterType: 'COMPANION',
+        reportedUserId: payload.reportedUserId,
+        reportedUserType: 'CUSTOMER',
+        categoryCode: payload.categoryCode,
+        description: payload.description,
+        bookingId,
+        reportRef: payload.reportRef,
+      }),
+      signal: AbortSignal.timeout(5000),
+    });
   }
 
   // ── POST /companion/safety/incident ──────────────────────────────────────

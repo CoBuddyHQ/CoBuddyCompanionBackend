@@ -549,6 +549,27 @@ export class InternalService {
       },
     });
 
+    await this.prisma.supportTicket.update({
+      where: { id: ticket.id },
+      data: { status: 'IN_PROGRESS', updatedAt: new Date() },
+    }).catch(() => {});
+
+    const notif = await this.prisma.notification.create({
+      data: {
+        companionId: ticket.companionId,
+        type: 'support',
+        title: `Support Reply: ${ticket.subject}`,
+        body: payload.message.slice(0, 120),
+        data: JSON.stringify({ ticketId: ticket.id }),
+        isRead: false,
+      },
+    }).catch(() => null);
+    if (notif) {
+      try {
+        this.notificationsGateway?.emitNotification?.(ticket.companionId, notif);
+      } catch {}
+    }
+
     return {
       success: true,
       data: {
@@ -561,6 +582,53 @@ export class InternalService {
     };
   }
 
+  async updateSupportTicketStatus(
+    ticketId: string,
+    status: string,
+    resolutionNote?: string,
+  ) {
+    const ticket = await this.prisma.supportTicket.findUnique({
+      where: { id: ticketId },
+    });
+    if (!ticket) {
+      return { success: true, updated: false, ticketId };
+    }
+
+    const mappedStatus = String(status || 'OPEN').toUpperCase();
+    const updated = await this.prisma.supportTicket.update({
+      where: { id: ticket.id },
+      data: { status: mappedStatus, updatedAt: new Date() },
+    });
+
+    if (resolutionNote && resolutionNote.trim()) {
+      await this.prisma.ticketMessage.create({
+        data: {
+          ticketId: ticket.id,
+          sender: 'agent',
+          text: `Ticket marked ${mappedStatus}: ${resolutionNote.trim()}`,
+        },
+      }).catch(() => {});
+    }
+
+    const notif = await this.prisma.notification.create({
+      data: {
+        companionId: ticket.companionId,
+        type: 'support',
+        title: `Ticket Status: ${mappedStatus}`,
+        body: resolutionNote?.trim() || `Your ticket "${ticket.subject}" is now ${mappedStatus}.`,
+        data: JSON.stringify({ ticketId: ticket.id, status: mappedStatus }),
+        isRead: false,
+      },
+    }).catch(() => null);
+    if (notif) {
+      try {
+        this.notificationsGateway?.emitNotification?.(ticket.companionId, notif);
+      } catch {}
+    }
+
+    return { success: true, updated: true, ticketId: ticket.id, status: updated.status };
+  }
+
   // ── S2S: Inbound Chat Message Relay from Customer Backend ──
   async handleChatRelay(body: { bookingId: string; conversationId: string; message: any }) {
     if (!body?.bookingId) {
@@ -570,7 +638,7 @@ export class InternalService {
       where: {
         OR: [{ requestId: body.bookingId }, { id: body.bookingId }],
       },
-      select: { id: true },
+      select: { id: true, companionId: true },
     });
 
     if (session && this.sessionGateway) {
@@ -588,6 +656,20 @@ export class InternalService {
       this.logger.log(`[S2S Chat Relay] Relayed message ${body.message.id} to session ${session.id} room`);
       return { success: true, sessionId: session.id };
     }
+
+    const pendingReq = await this.prisma.bookingRequest.findUnique({
+      where: { id: body.bookingId },
+      select: { companionId: true },
+    }).catch(() => null);
+    if (pendingReq?.companionId) {
+      this.notificationsGateway?.emitBookingUpdated?.(pendingReq.companionId, {
+        requestId: body.bookingId,
+        hasNewMessage: true,
+        message: body.message,
+      });
+      return { success: true, companionId: pendingReq.companionId };
+    }
+
     this.logger.warn(`[S2S Chat Relay] No session found matching bookingId ${body.bookingId}`);
     return { success: false, reason: 'Session not found' };
   }

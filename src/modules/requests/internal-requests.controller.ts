@@ -82,4 +82,15 @@ export class InternalRequestsController {
   ) {
     return this.requestsService.syncPaymentStatus(bookingId, dto.paymentStatus);
   }
+
+  @Post(':bookingId/cancel')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Synchronize customer or admin cancellation to companion booking request/session' })
+  @ApiHeader({ name: 'X-Internal-Service-Key', required: true })
+  async cancelInternalBooking(
+    @Param('bookingId') bookingId: string,
+    @Body() body?: { reason?: string },
+  ) {
+    return this.requestsService.cancelInternalBooking(bookingId, body?.reason);
+  }
 }

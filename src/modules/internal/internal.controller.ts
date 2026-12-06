@@ -104,6 +104,17 @@ export class InternalController {
     return this.internalService.addSupportTicketMessage(ticketId, body);
   }
 
+  @Post('tickets/:id/status')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Internal S2S status update from Admin for companion support ticket' })
+  @ApiHeader({ name: 'X-Internal-Service-Key', required: true })
+  async updateTicketStatus(
+    @Param('id') ticketId: string,
+    @Body() body: { status: string; resolutionNote?: string },
+  ) {
+    return this.internalService.updateSupportTicketStatus(ticketId, body.status, body.resolutionNote);
+  }
+
   @Post('chat/relay')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Internal S2S chat message relay from Customer Backend' })
