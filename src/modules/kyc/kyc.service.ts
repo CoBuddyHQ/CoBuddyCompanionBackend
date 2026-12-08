@@ -257,6 +257,9 @@ export class KycService {
   async saveBank(companionId: string, dto: SaveBankDto) {
     const rawAcc = dto.accountNumber || dto.maskedAccount || '';
     const maskedAccount = dto.maskedAccount || (rawAcc.length >= 4 ? `••••${rawAcc.slice(-4)}` : rawAcc || '••••');
+    const autoVerifyBank =
+      process.env.ALLOW_SIMULATED_PAYMENTS === 'true' &&
+      process.env.NODE_ENV !== 'production';
 
     await this.prisma.companionKYC.upsert({
       where: { companionId },
@@ -266,7 +269,7 @@ export class KycService {
         bankIfsc: dto.ifsc,
         bankAccountType: dto.accountType ?? 'savings',
         bankName: dto.bankName ?? 'Bank Account',
-        bankVerified: false,
+        bankVerified: autoVerifyBank,
       },
       create: {
         companionId,
@@ -275,14 +278,18 @@ export class KycService {
         bankIfsc: dto.ifsc,
         bankAccountType: dto.accountType ?? 'savings',
         bankName: dto.bankName ?? 'Bank Account',
-        bankVerified: false,
+        bankVerified: autoVerifyBank,
       },
     });
+    if (autoVerifyBank) {
+      await this.logCompletion(companionId, 'bank', 'BankDetailsScreen').catch(() => {});
+    }
     return { success: true, onboardingStatus: await this.progressEngine.getOnboardingStatus(companionId),
       bankId: `bank-${companionId.slice(-8)}`,
       maskedAccount,
       bankName: dto.bankName ?? 'Bank Account',
-      message: 'Bank account submitted for verification.',
+      bankVerified: autoVerifyBank,
+      message: autoVerifyBank ? 'Bank account linked and verified.' : 'Bank account submitted for verification.',
     };
   }
 

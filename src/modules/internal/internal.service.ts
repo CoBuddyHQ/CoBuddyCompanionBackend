@@ -428,13 +428,109 @@ export class InternalService {
   }
 
   // ── S2S: EXTEND SESSION BY BOOKING ID ────────────────────────────────────────
-  async extendSessionByBooking(_bookingId: string, extraMinutes: number) {
+  async extendSessionByBooking(bookingId: string, extraMinutes: number) {
     if (!Number.isInteger(extraMinutes) || extraMinutes < 30 || extraMinutes > 180) {
       throw new BadRequestException('Extension must be 30–180 minutes');
     }
-    throw new ServiceUnavailableException(
-      'Internal session extension is disabled until customer approval and verified payment are available. No session or earnings state was changed.',
-    );
+    const allowSimulated =
+      process.env.ALLOW_SIMULATED_PAYMENTS === 'true' &&
+      process.env.NODE_ENV !== 'production';
+    if (!allowSimulated) {
+      throw new ServiceUnavailableException(
+        'Internal session extension is disabled until customer approval and verified payment are available. No session or earnings state was changed.',
+      );
+    }
+
+    const session = await this.prisma.session.findFirst({
+      where: {
+        OR: [{ requestId: bookingId }, { id: bookingId }],
+      },
+    });
+    if (!session) {
+      throw new NotFoundException(`Session for booking ${bookingId} not found`);
+    }
+    if (!['checked_in', 'active', 'extending'].includes(session.status)) {
+      throw new BadRequestException('Only an active session can be extended.');
+    }
+
+    const currentDuration = Math.max(30, session.durationMinutes || 60);
+    const currentEstimated = Number(session.estimatedTotal || 0);
+    const extraEarning = Math.max(0, Math.round((currentEstimated / currentDuration) * extraMinutes));
+    const baseEnd = session.scheduledEnd ? new Date(session.scheduledEnd) : new Date();
+    const nextEnd = new Date(baseEnd.getTime() + extraMinutes * 60 * 1000);
+
+    const updated = await this.prisma.session.update({
+      where: { id: session.id },
+      data: {
+        durationMinutes: currentDuration + extraMinutes,
+        scheduledEnd: nextEnd,
+        estimatedTotal: currentEstimated + extraEarning,
+      },
+    });
+
+    await this.prisma.notification.create({
+      data: {
+        companionId: session.companionId,
+        type: 'session' as any,
+        title: `Session Extended +${extraMinutes} min`,
+        body: `Customer extended the session by ${extraMinutes} minutes (+₹${extraEarning} estimated earning).`,
+        isRead: false,
+      },
+    }).catch(() => {});
+
+    try {
+      this.notificationsGateway?.emitSessionUpdated(session.companionId, {
+        sessionId: session.id,
+        status: updated.status,
+      });
+    } catch {}
+
+    return { success: true, session: updated, extraEarning };
+  }
+
+  // ── S2S: CREDIT TIP BY BOOKING ID ─────────────────────────────────────────
+  async creditTipByBooking(bookingId: string, amount: number) {
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new BadRequestException('Tip amount must be positive.');
+    }
+    const allowSimulated =
+      process.env.ALLOW_SIMULATED_PAYMENTS === 'true' &&
+      process.env.NODE_ENV !== 'production';
+    if (!allowSimulated) {
+      throw new ServiceUnavailableException('Tip processing is not enabled.');
+    }
+
+    const session = await this.prisma.session.findFirst({
+      where: { OR: [{ requestId: bookingId }, { id: bookingId }] },
+    });
+    if (!session) {
+      throw new NotFoundException(`Session for booking ${bookingId} not found`);
+    }
+
+    const tx = await this.prisma.earningsTransaction.create({
+      data: {
+        companionId: session.companionId,
+        sessionId: session.id,
+        type: 'safety_bonus',
+        status: 'payout_eligible',
+        amount,
+        customerInitials: session.customerInitials,
+        description: `Customer tip / gratuity for ${session.venueName}`,
+        payoutEligibleAt: new Date(),
+      },
+    });
+
+    await this.prisma.notification.create({
+      data: {
+        companionId: session.companionId,
+        type: 'payout' as any,
+        title: `You received a ₹${amount} tip! 🎉`,
+        body: `${session.customerInitials || 'Customer'} sent a ₹${amount} appreciation tip for your session at ${session.venueName}.`,
+        isRead: false,
+      },
+    }).catch(() => {});
+
+    return { success: true, transactionId: tx.id, amount };
   }
 
   // ── S2S: Admin Verification Decision (Approve / Reject) ──

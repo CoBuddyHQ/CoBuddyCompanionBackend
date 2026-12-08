@@ -71,6 +71,17 @@ export class InternalController {
     return this.internalService.extendSessionByBooking(bookingId, body?.extraMinutes || 30);
   }
 
+  @Post('sessions/:bookingId/tip')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Internal S2S tip credit from Customer Backend for a session' })
+  @ApiHeader({ name: 'X-Internal-Service-Key', required: true })
+  async creditTip(
+    @Param('bookingId') bookingId: string,
+    @Body() body: { amount: number },
+  ) {
+    return this.internalService.creditTipByBooking(bookingId, Number(body?.amount || 0));
+  }
+
   @Post('companions/:id/verification-decision')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Internal S2S verification decision from Admin' })

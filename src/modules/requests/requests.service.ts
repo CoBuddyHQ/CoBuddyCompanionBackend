@@ -183,7 +183,13 @@ export class RequestsService {
 
     const companion = await this.prisma.companion.findFirst({
       where: { id: dto.companionId, accountStatus: 'active', verificationStatus: 'approved', profileStatus: 'published' },
-      select: { id: true, hourlyRate: true },
+      select: {
+        id: true,
+        hourlyRate: true,
+        city: true,
+        categories: { select: { category: true } },
+        serviceAreas: { select: { city: true, area: true } },
+      },
     });
     if (!companion) {
       throw new NotFoundException(`Companion with ID ${dto.companionId} is not eligible for a booking`);
@@ -214,6 +220,23 @@ export class RequestsService {
     if (overlappingRequest) throw new ConflictException('Companion already has an overlapping pending request.');
 
     const category = this.mapToCategoryEnum(dto.category);
+    const companionCategories = Array.isArray((companion as any).categories)
+      ? (companion as any).categories.map((c: any) => String(c.category))
+      : [];
+    const companionCities = [
+      (companion as any).city,
+      ...(Array.isArray((companion as any).serviceAreas) ? (companion as any).serviceAreas.map((s: any) => s.city) : []),
+    ]
+      .filter(Boolean)
+      .map((c) => String(c).toLowerCase());
+    const categoryMatched = companionCategories.includes(String(category));
+    const cityMatched =
+      Boolean(dto.venueCity) &&
+      companionCities.includes(String(dto.venueCity).trim().toLowerCase());
+    const matchScore = Math.min(
+      98,
+      62 + (categoryMatched ? 18 : 6) + (cityMatched ? 10 : 4) + (dto.customerVerified ? 8 : 0),
+    );
 
     const created = await this.prisma.$transaction(async (tx) => {
       const req = await tx.bookingRequest.create({
@@ -224,6 +247,7 @@ export class RequestsService {
           category,
           customerInitials: dto.customerInitials || 'C.U.',
           ...(dto.customerTrustScore !== undefined ? { customerTrustScore: dto.customerTrustScore } : {}),
+          ...(dto.customerSessionCount !== undefined ? { customerSessionCount: dto.customerSessionCount } : {}),
           customerVerified: dto.customerVerified === true,
           customerSafetyConsent: dto.customerSafetyConsent,
           venueName: dto.venueName,
@@ -236,8 +260,9 @@ export class RequestsService {
           proposedStart,
           proposedEnd,
           durationMinutes: dto.durationMinutes,
-          language: dto.language || 'Unspecified',
+          language: dto.language || 'English',
           estimatedEarning: dto.estimatedEarning,
+          matchScore,
           customerNote: dto.customerNote || null,
           expiresAt,
           status: 'pending',

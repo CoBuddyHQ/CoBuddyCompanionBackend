@@ -33,6 +33,11 @@ export class CreateInternalBookingRequestDto {
   @IsOptional()
   customerTrustScore?: number;
 
+  @IsNumber()
+  @Min(0)
+  @IsOptional()
+  customerSessionCount?: number;
+
   @IsBoolean()
   customerVerified!: boolean;
 

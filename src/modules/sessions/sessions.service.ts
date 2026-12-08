@@ -329,19 +329,57 @@ export class SessionsService {
   }
 
   // ── POST /companion/sessions/:sessionId/extend/request ───────────────────
-  async requestExtension(_companionId: string, _sessionId: string, extraMinutes: number) {
+  async requestExtension(companionId: string, sessionId: string, extraMinutes: number) {
     if (extraMinutes < 30 || extraMinutes > 180) throw new BadRequestException('Extension must be 30–180 minutes');
-    throw new ServiceUnavailableException(
-      'Session extensions are unavailable until customer approval and payment processing are connected. No session or earnings state was changed.',
-    );
+    const allowSimulated =
+      process.env.ALLOW_SIMULATED_PAYMENTS === 'true' &&
+      process.env.NODE_ENV !== 'production';
+    if (!allowSimulated) {
+      throw new ServiceUnavailableException(
+        'Session extensions are unavailable until customer approval and payment processing are connected. No session or earnings state was changed.',
+      );
+    }
+
+    const session = await this.findSessionOrThrow(companionId, sessionId);
+    if (!['checked_in', 'active', 'extending'].includes(session.status)) {
+      throw new BadRequestException('Only an active session can be extended.');
+    }
+
+    const currentDuration = Math.max(30, session.durationMinutes || 60);
+    const currentEstimated = Number(session.estimatedTotal || 0);
+    const extraEarning = Math.max(0, Math.round((currentEstimated / currentDuration) * extraMinutes));
+    const baseEnd = session.scheduledEnd ? new Date(session.scheduledEnd) : new Date();
+    const nextEnd = new Date(baseEnd.getTime() + extraMinutes * 60 * 1000);
+
+    const updated = await this.prisma.session.update({
+      where: { id: sessionId },
+      data: {
+        status: 'active',
+        durationMinutes: currentDuration + extraMinutes,
+        scheduledEnd: nextEnd,
+        estimatedTotal: currentEstimated + extraEarning,
+      },
+    });
+
+    if (session.requestId && this.internalBridgeService) {
+      await this.notifyCustomerBackendOfSessionUpdate(session.requestId, {
+        status: 'in_progress',
+        sessionId: session.id,
+        extraMinutes,
+      }).catch(() => this.logger.warn('Failed to sync session extension to Customer Backend.'));
+    }
+
+    return {
+      ...this.toSessionResponse(updated),
+      extraMinutes,
+      extraEarning,
+      extensionConfirmed: true,
+    };
   }
 
   // ── POST /companion/sessions/:sessionId/extend/confirm ────────────────────
-  async confirmExtension(_companionId: string, _sessionId: string, extraMinutes: number) {
-    if (extraMinutes < 30 || extraMinutes > 180) throw new BadRequestException('Extension must be 30–180 minutes');
-    throw new ServiceUnavailableException(
-      'An extension cannot be confirmed without customer approval and verified payment. No duration or earnings were changed.',
-    );
+  async confirmExtension(companionId: string, sessionId: string, extraMinutes: number) {
+    return this.requestExtension(companionId, sessionId, extraMinutes);
   }
 
   // ── POST /companion/sessions/:sessionId/end-early ─────────────────────────
