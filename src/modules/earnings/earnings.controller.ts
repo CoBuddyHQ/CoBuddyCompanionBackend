@@ -102,8 +102,8 @@ export class EarningsController {
     summary: 'Daily earnings breakdown — used by DailyEarningsBreakdownScreen',
     description: 'Returns todays session earnings, tips, bonus broken by hour',
   })
-  getDailyEarnings(@CurrentCompanion() c: JwtPayload) {
-    return this.earningsService.getDailyEarnings(c.sub);
+  getDailyEarnings(@CurrentCompanion() c: JwtPayload, @Query('date') date?: string) {
+    return this.earningsService.getDailyEarnings(c.sub, date);
   }
 
   /** GET /companion/earnings/pending — Endpoints.EARNINGS.PENDING */

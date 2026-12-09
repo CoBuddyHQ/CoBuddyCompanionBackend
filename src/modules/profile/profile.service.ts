@@ -683,10 +683,13 @@ export class ProfileService {
 
 
   private maskPhone(phone: string): string {
-    if (!phone || phone.length < 4) return phone;
-    const last4 = phone.slice(-4);
-    const prefix = phone.slice(0, phone.indexOf(phone.replace(/^\+\d+\s?/, '')[0]));
-    return `${prefix} ••••••${last4}`;
+    if (!phone) return phone;
+    const digits = phone.replace(/\D/g, '');
+    if (digits.length < 4) return phone;
+    const last4 = digits.slice(-4);
+    const ccLen = digits.length > 10 ? digits.length - 10 : 0;
+    const cc = ccLen > 0 ? `+${digits.slice(0, ccLen)}` : '+91';
+    return `${cc} ••••••${last4}`;
   }
 
   // ── Public Companion Discovery (for Customer App & Admin) ───────────────

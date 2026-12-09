@@ -143,15 +143,24 @@ export class SettingsService {
 
   // ─── POST /companion/settings/account/delete ─────────────────────────────
   async deleteAccount(companionId: string) {
-    // In a real system, we might soft-delete or anonymize data based on compliance.
-    // For this scaffold, we will actually delete the Companion record which cascades.
-    await this.prisma.companion.delete({
-      where: { id: companionId },
-    });
+    await this.prisma.$transaction([
+      this.prisma.companion.update({
+        where: { id: companionId },
+        data: {
+          accountStatus: 'deleted',
+          isAvailable: false,
+          isOnline: false,
+        },
+      }),
+      this.prisma.refreshToken.updateMany({
+        where: { companionId },
+        data: { isRevoked: true },
+      }),
+    ]);
 
-    return { 
-      success: true, 
-      message: 'Your account has been permanently deleted.' 
+    return {
+      success: true,
+      message: 'Your account has been scheduled for deletion and logged out from all sessions.',
     };
   }
 }

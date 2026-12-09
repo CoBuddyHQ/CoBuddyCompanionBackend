@@ -86,6 +86,7 @@ class ReportCustomerDto {
 class IncidentDto {
   @ApiProperty() @IsString() description: string;
   @ApiPropertyOptional() @IsOptional() @IsString() sessionId?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() category?: string;
 }
 class EvidenceDto {
   @ApiProperty({ isArray: true }) @IsArray() @IsString({ each: true }) evidenceUrls: string[];
@@ -179,7 +180,7 @@ export class SafetyController {
   @Post('incident') @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Submit incident report — Endpoints.SAFETY.INCIDENT_REPORT' })
   reportIncident(@CurrentCompanion() c: JwtPayload, @Body() dto: IncidentDto) {
-    return this.safetyService.reportIncident(c.sub, dto.description, dto.sessionId);
+    return this.safetyService.reportIncident(c.sub, dto.description, dto.sessionId, dto.category);
   }
 
   @Post('incident/:reportId/evidence') @HttpCode(HttpStatus.OK)

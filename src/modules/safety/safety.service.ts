@@ -371,9 +371,10 @@ export class SafetyService {
   }
 
   // ── POST /companion/safety/incident ──────────────────────────────────────
-  async reportIncident(companionId: string, description: string, sessionId?: string) {
+  async reportIncident(companionId: string, description: string, sessionId?: string, category?: string) {
+    const formattedDesc = category ? `[${category}] ${description}` : description;
     const report = await this.prisma.incidentReport.create({
-      data: { companionId, sessionId: sessionId ?? null, description },
+      data: { companionId, sessionId: sessionId ?? null, description: formattedDesc },
     });
     return { reportId: report.id, message: 'Incident report submitted.', status: 'submitted' };
   }
@@ -415,7 +416,12 @@ export class SafetyService {
   }
 
   private maskPhone(phone: string): string {
-    if (!phone || phone.length < 4) return phone;
-    return `+91 ••••••${phone.slice(-4)}`;
+    if (!phone) return phone;
+    const digits = phone.replace(/\D/g, '');
+    if (digits.length < 4) return phone;
+    const last4 = digits.slice(-4);
+    const ccLen = digits.length > 10 ? digits.length - 10 : 0;
+    const cc = ccLen > 0 ? `+${digits.slice(0, ccLen)}` : '+91';
+    return `${cc} ••••••${last4}`;
   }
 }

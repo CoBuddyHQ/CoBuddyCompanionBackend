@@ -551,8 +551,12 @@ export class EarningsService {
       session_earning: 'credit',
       extension_earning: 'credit',
       safety_bonus: 'credit',
+      tip_earning: 'credit',
+      tip: 'credit',
+      refund: 'credit',
       payout_transfer: 'debit',
       deducted: 'debit',
+      penalty: 'debit',
       pending_review: 'pending',
     };
     const txType = typeMap[t.type] ?? (t.status === 'pending_review' ? 'pending' : 'credit');

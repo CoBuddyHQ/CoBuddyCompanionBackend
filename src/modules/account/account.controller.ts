@@ -63,12 +63,18 @@ export class AccountController {
     return this.accountService.deleteAccount(c.sub, dto);
   }
 
-  /** GET/POST /companion/account/data-export — Endpoints.ACCOUNT.DATA_EXPORT */
+  /** GET /companion/account/data-export — Endpoints.ACCOUNT.DATA_EXPORT */
   @Get('data-export')
+  @ApiOperation({ summary: 'Get companion account data export' })
+  getExportData(@CurrentCompanion() c: JwtPayload) {
+    return this.accountService.exportData(c.sub);
+  }
+
+  /** POST /companion/account/data-export */
   @Post('data-export')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Request data export download link' })
-  exportData(@CurrentCompanion() c: JwtPayload) {
+  @ApiOperation({ summary: 'Request data export archive' })
+  postExportData(@CurrentCompanion() c: JwtPayload) {
     return this.accountService.exportData(c.sub);
   }
 }

@@ -147,14 +147,45 @@ export class AccountService {
     return { success: true, message: 'Account scheduled for deletion. We are sorry to see you go.' };
   }
 
-  // ─── GET /companion/account/data-export ────────────────────────────────────
+  // ─── GET/POST /companion/account/data-export ───────────────────────────────
   async exportData(companionId: string) {
-    // Generate secure data export archive link for companion
+    const [companion, settings, requestCount, sessionCount, txCount, payoutCount] = await Promise.all([
+      this.prisma.companion.findUnique({
+        where: { id: companionId },
+        select: {
+          id: true,
+          displayName: true,
+          city: true,
+          profileStatus: true,
+          accountStatus: true,
+          verificationStatus: true,
+          createdAt: true,
+        },
+      }),
+      this.prisma.companionSettings.findUnique({
+        where: { companionId },
+      }),
+      this.prisma.bookingRequest.count({ where: { companionId } }),
+      this.prisma.session.count({ where: { companionId } }),
+      this.prisma.earningsTransaction.count({ where: { companionId } }),
+      this.prisma.payoutRecord.count({ where: { companionId } }),
+    ]);
+
+    const exportedAt = new Date().toISOString();
     return {
       success: true,
-      downloadLink: 'https://cdn.cobuddy.com/exports/companion_data_cb2049.zip',
-      expiresIn: '24h',
-      message: 'Data export generated successfully. Link expires in 24 hours.',
+      exportedAt,
+      message: 'Account data export summary generated.',
+      archive: {
+        companion,
+        settings,
+        counts: {
+          bookingRequests: requestCount,
+          sessions: sessionCount,
+          transactions: txCount,
+          payouts: payoutCount,
+        },
+      },
     };
   }
 }

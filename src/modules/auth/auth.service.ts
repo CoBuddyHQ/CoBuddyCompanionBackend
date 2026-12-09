@@ -213,10 +213,13 @@ export class AuthService {
   // ── Helpers ───────────────────────────────────────────────────────────────
 
   private maskPhone(phone: string): string {
-    if (phone.length < 4) return phone;
-    const last4 = phone.slice(-4);
-    const prefix = phone.slice(0, phone.length - 10);
-    return `${prefix} ••••••${last4}`;
+    if (!phone) return '';
+    const digits = phone.replace(/\D/g, '');
+    if (digits.length < 4) return phone;
+    const last4 = digits.slice(-4);
+    const ccLen = digits.length > 10 ? digits.length - 10 : 0;
+    const cc = ccLen > 0 ? `+${digits.slice(0, ccLen)}` : '+91';
+    return `${cc} ••••••${last4}`;
   }
 
   private async generateTokens(companion: any, deviceId?: string, deviceName?: string) {
