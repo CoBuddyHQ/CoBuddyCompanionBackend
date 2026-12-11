@@ -20,7 +20,14 @@ export class UploadsService {
     const cloudName = this.config.get('CLOUDINARY_CLOUD_NAME');
     const apiKey = this.config.get('CLOUDINARY_API_KEY');
     const apiSecret = this.config.get('CLOUDINARY_API_SECRET');
-    if (cloudName && apiKey && apiSecret && apiSecret !== 'YOUR_API_SECRET') {
+    const isConfigured = (value: unknown): value is string => {
+      if (typeof value !== 'string') return false;
+      const trimmed = value.trim();
+      return trimmed.length > 0 &&
+        !/^(YOUR[_-]|REPLACE[_-]|PLACEHOLDER|CHANGEME|<)/i.test(trimmed) &&
+        !/^(YOUR_API_SECRET|YOUR_CLOUDINARY_API_SECRET)$/i.test(trimmed);
+    };
+    if (isConfigured(cloudName) && isConfigured(apiKey) && isConfigured(apiSecret)) {
       cloudinary.config({
         cloud_name: cloudName,
         api_key: apiKey,
@@ -28,6 +35,8 @@ export class UploadsService {
       });
       this.isCloudinaryConfigured = true;
       this.logger.log(`Cloudinary configured for ${cloudName}`);
+    } else {
+      this.logger.warn('Cloudinary credentials missing or placeholders; public uploads require valid persistent storage in production.');
     }
   }
 
