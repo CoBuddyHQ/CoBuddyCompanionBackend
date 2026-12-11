@@ -1,4 +1,5 @@
 import { Controller, Get, Optional, ServiceUnavailableException } from '@nestjs/common';
+import { SkipThrottle } from '@nestjs/throttler';
 import { PrismaService } from './prisma/prisma.service';
 import { RedisService, RedisHealthStatus } from './common/redis/redis.service';
 
@@ -21,11 +22,13 @@ export class AppController {
     };
   }
 
+  @SkipThrottle()
   @Get('health')
   async getHealth() {
     return this.buildReadinessReport();
   }
 
+  @SkipThrottle()
   @Get('health/ready')
   async getReadiness() {
     return this.buildReadinessReport();
