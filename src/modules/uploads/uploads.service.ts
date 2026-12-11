@@ -17,10 +17,12 @@ export class UploadsService {
     private prisma: PrismaService,
     private config: ConfigService,
   ) {
-    const cloudName = this.config.get('CLOUDINARY_CLOUD_NAME');
-    const apiKey = this.config.get('CLOUDINARY_API_KEY');
-    const apiSecret = this.config.get('CLOUDINARY_API_SECRET');
-    if (cloudName && apiKey && apiSecret && apiSecret !== 'YOUR_API_SECRET') {
+    const cloudName = String(this.config.get('CLOUDINARY_CLOUD_NAME') || '').trim();
+    const apiKey = String(this.config.get('CLOUDINARY_API_KEY') || '').trim();
+    const apiSecret = String(this.config.get('CLOUDINARY_API_SECRET') || '').trim();
+    const isPlaceholder = (val: string) =>
+      !val || /^(YOUR_|REPLACE_|<|changeme|example)/i.test(val);
+    if (!isPlaceholder(cloudName) && !isPlaceholder(apiKey) && !isPlaceholder(apiSecret)) {
       cloudinary.config({
         cloud_name: cloudName,
         api_key: apiKey,
@@ -106,23 +108,38 @@ export class UploadsService {
       finalKey = `private/${fileKey}`;
       await this.saveLocally(file, finalKey);
       url = `/api/v1/companion/uploads/files/${uploadId}`;
-    } else if (this.isCloudinaryConfigured) {
-      const publicId = `cobuddy/companions/${companionId}/${category}/${crypto.randomBytes(16).toString('hex')}`;
-      const uploadResult = await this.uploadToCloudinary(file, publicId);
-      url = uploadResult.secure_url;
-      finalKey = uploadResult.public_id;
-    } else if (this.config.get('AWS_ACCESS_KEY_ID') && this.config.get('AWS_SECRET_ACCESS_KEY')) {
-      url = await this.uploadToS3(file, fileKey);
     } else {
-      const base =
-        this.config.get<string>('PUBLIC_MEDIA_BASE_URL') ||
-        (this.config.get('NODE_ENV') !== 'production' ? 'http://10.0.2.2:4401' : null);
-      if (!base || !/^https?:\/\//.test(base)) {
-        throw new ServiceUnavailableException('PUBLIC_MEDIA_BASE_URL is required for local public uploads');
+      let uploadedViaCloud = false;
+      if (this.isCloudinaryConfigured) {
+        try {
+          const publicId = `cobuddy/companions/${companionId}/${category}/${crypto.randomBytes(16).toString('hex')}`;
+          const uploadResult = await this.uploadToCloudinary(file, publicId);
+          url = uploadResult.secure_url;
+          finalKey = uploadResult.public_id;
+          uploadedViaCloud = true;
+        } catch (err: any) {
+          this.logger.error(`Cloudinary upload failed: ${err?.message || err}`);
+          if (this.config.get('NODE_ENV') === 'production') {
+            throw new ServiceUnavailableException('Media upload provider is temporarily unavailable');
+          }
+        }
       }
-      finalKey = `public/${fileKey}`;
-      const relativeUrl = await this.saveLocally(file, finalKey);
-      url = `${base.replace(/\/+$/, '')}${relativeUrl}`;
+
+      if (!uploadedViaCloud) {
+        if (this.config.get('AWS_ACCESS_KEY_ID') && this.config.get('AWS_SECRET_ACCESS_KEY')) {
+          url = await this.uploadToS3(file, fileKey);
+        } else {
+          const base =
+            this.config.get<string>('PUBLIC_MEDIA_BASE_URL') ||
+            (this.config.get('NODE_ENV') !== 'production' ? 'http://10.0.2.2:4401' : null);
+          if (!base || !/^https?:\/\//.test(base)) {
+            throw new ServiceUnavailableException('PUBLIC_MEDIA_BASE_URL is required for local public uploads');
+          }
+          finalKey = `public/${fileKey}`;
+          const relativeUrl = await this.saveLocally(file, finalKey);
+          url = `${base.replace(/\/+$/, '')}${relativeUrl}`;
+        }
+      }
     }
 
     // Track upload in DB

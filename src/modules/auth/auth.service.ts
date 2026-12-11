@@ -229,9 +229,10 @@ export class AuthService {
       accountStatus: companion.accountStatus,
     };
 
+    const jwtExpiresIn = String(this.config.get('JWT_EXPIRES_IN') || '30d').trim();
     const accessToken = this.jwt.sign(payload, {
       secret: this.config.get('JWT_SECRET'),
-      expiresIn: this.config.get('JWT_EXPIRES_IN') || '30d',
+      expiresIn: jwtExpiresIn as any,
     });
 
     const refreshTokenValue = this.generateRefreshToken();
@@ -250,8 +251,17 @@ export class AuthService {
     return {
       accessToken,
       refreshToken: refreshTokenValue,
-      expiresIn: 2592000, // 30 days in seconds
+      expiresIn: this.parseExpiresInSeconds(jwtExpiresIn),
     };
+  }
+
+  private parseExpiresInSeconds(expiresIn: string): number {
+    if (/^\d+$/.test(expiresIn)) return Number(expiresIn);
+    const m = /^(\d+)([smhd])$/i.exec(expiresIn);
+    if (!m) return 900;
+    const n = Number(m[1]);
+    const mult: Record<string, number> = { s: 1, m: 60, h: 3600, d: 86400 };
+    return n * (mult[m[2].toLowerCase()] || 60);
   }
 
   private generateRefreshToken(): string {

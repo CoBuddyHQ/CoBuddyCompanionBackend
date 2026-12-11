@@ -1,7 +1,9 @@
 import { Injectable, NotFoundException, BadRequestException, ConflictException, ServiceUnavailableException, Optional } from '@nestjs/common';
+import { Category } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { ProgressEngineService } from './progress-engine.service';
 import { InternalBridgeService } from '../internal/internal-bridge.service';
+import { MasterDataService } from '../master-data/master-data.service';
 import { BasicDetailsDto, SaveDeclarationDto, SubmitGovernmentIdDto, UpdateGovernmentIdTypeDto, SubmitSelfieDto, SaveAddressDto, SavePanDto, SaveBankDto, VerifyBankDto, SaveUpiDto } from './dto/kyc.dto';
 
 @Injectable()
@@ -10,6 +12,7 @@ export class KycService {
     private prisma: PrismaService,
     private progressEngine: ProgressEngineService,
     @Optional() private internalBridgeService?: InternalBridgeService,
+    @Optional() private masterData?: MasterDataService,
   ) {}
 
   // ─── GET /companion/kyc/status ───────────────────────────────────────────────
@@ -400,13 +403,24 @@ export class KycService {
         }
 
         if (Array.isArray(draft.experienceCategories) && draft.experienceCategories.length > 0) {
-          await this.prisma.companionCategory.deleteMany({ where: { companionId } });
-          await this.prisma.companionCategory.createMany({
-            data: draft.experienceCategories.map((cat: string) => ({
-              companionId,
-              category: cat,  // FIX: Prisma schema field is 'category', not 'categoryName'
-            })),
-          });
+          const bundle = await this.masterData?.getBundle().catch(() => null);
+          const resolvedCategories = Array.from(
+            new Set<Category>(
+              draft.experienceCategories
+                .map((cat: string) => MasterDataService.resolveCategoryEnum(cat, bundle?.interests, true))
+                .filter((cat): cat is Category => Boolean(cat)),
+            ),
+          );
+          if (resolvedCategories.length > 0) {
+            await this.prisma.companionCategory.deleteMany({ where: { companionId } });
+            await this.prisma.companionCategory.createMany({
+              data: resolvedCategories.map((category) => ({
+                companionId,
+                category,
+              })),
+              skipDuplicates: true,
+            });
+          }
         }
       } catch (e) {
         // Fallback if JSON parse fails

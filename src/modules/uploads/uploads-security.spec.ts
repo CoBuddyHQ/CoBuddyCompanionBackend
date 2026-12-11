@@ -11,4 +11,15 @@ describe('private upload boundary', () => {
     const file = { originalname: 'test.png', mimetype: 'image/png', buffer: Buffer.from('89504e470d0a1a0a', 'hex') } as Express.Multer.File;
     await expect(service.uploadFile('owner', file, 'kyc_identity')).rejects.toThrow('Private document storage');
   });
+  it('ignores placeholder Cloudinary secrets so public uploads do not fail with 500 in development', async () => {
+    const cfg: Record<string, string> = {
+      NODE_ENV: 'production',
+      CLOUDINARY_CLOUD_NAME: 'demo',
+      CLOUDINARY_API_KEY: '12345',
+      CLOUDINARY_API_SECRET: 'YOUR_CLOUDINARY_API_SECRET',
+    };
+    const service = new UploadsService({} as any, { get: (name: string) => cfg[name] } as any);
+    const file = { originalname: 'photo.png', mimetype: 'image/png', size: 8, buffer: Buffer.from('89504e470d0a1a0a', 'hex') } as Express.Multer.File;
+    await expect(service.uploadFile('owner', file, 'profile_photo')).rejects.toThrow('Persistent media storage is not configured');
+  });
 });

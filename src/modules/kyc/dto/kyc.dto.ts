@@ -1,28 +1,41 @@
 import { IsString, IsOptional, IsDateString, IsEmail, IsBoolean } from 'class-validator';
+import { Transform } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+
+const emptyStringToUndefined = ({ value }: { value: unknown }) => {
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  return trimmed === '' ? undefined : trimmed;
+};
 
 export class BasicDetailsDto {
   @ApiPropertyOptional({ example: 'Aditi Sharma' })
+  @Transform(emptyStringToUndefined)
   @IsOptional() @IsString()
   legalName?: string;
 
   @ApiPropertyOptional({ example: 'Aditi' })
+  @Transform(emptyStringToUndefined)
   @IsOptional() @IsString()
   legalFirstName?: string;
 
   @ApiPropertyOptional({ example: 'Sharma' })
+  @Transform(emptyStringToUndefined)
   @IsOptional() @IsString()
   legalLastName?: string;
 
   @ApiPropertyOptional({ example: 'Adi' })
+  @Transform(emptyStringToUndefined)
   @IsOptional() @IsString()
   displayName?: string;
 
   @ApiPropertyOptional({ example: 'aditi@example.com' })
+  @Transform(emptyStringToUndefined)
   @IsOptional() @IsEmail()
   email?: string;
 
   @ApiPropertyOptional({ example: '1995-08-15T00:00:00.000Z' })
+  @Transform(emptyStringToUndefined)
   @IsOptional() @IsDateString()
   dateOfBirth?: string;
 

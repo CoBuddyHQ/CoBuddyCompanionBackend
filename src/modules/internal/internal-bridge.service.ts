@@ -46,7 +46,7 @@ export class InternalBridgeService {
           'X-Internal-Service-Key': this.internalSecret,
           'X-Correlation-Id': crypto.randomUUID(),
         },
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
       });
       if (res.ok) {
         const json: any = await res.json();
@@ -99,7 +99,7 @@ export class InternalBridgeService {
         method: 'POST',
         headers,
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
       });
 
       if (res.status === 404) {
@@ -108,7 +108,7 @@ export class InternalBridgeService {
           method: 'POST',
           headers,
           body: JSON.stringify(body),
-          signal: AbortSignal.timeout(5000),
+          signal: AbortSignal.timeout(12000),
         });
       }
 
@@ -157,7 +157,7 @@ export class InternalBridgeService {
           'X-Correlation-Id': crypto.randomUUID(),
         },
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
       });
       return res.ok;
     } catch (e: any) {
@@ -190,7 +190,7 @@ export class InternalBridgeService {
           'X-Correlation-Id': crypto.randomUUID(),
         },
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
       });
       return res.ok;
     } catch (e: any) {
@@ -223,7 +223,7 @@ export class InternalBridgeService {
           'X-Correlation-Id': crypto.randomUUID(),
         },
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
       });
       return res.ok;
     } catch (e: any) {
@@ -254,7 +254,7 @@ export class InternalBridgeService {
           'X-Correlation-Id': crypto.randomUUID(),
         },
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
       });
       return res.ok;
     } catch (e: any) {
@@ -284,7 +284,7 @@ export class InternalBridgeService {
           'X-Correlation-Id': crypto.randomUUID(),
         },
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
       });
       return res.ok;
     } catch (e: any) {

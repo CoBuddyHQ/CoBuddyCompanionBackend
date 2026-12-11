@@ -163,14 +163,14 @@ export class MasterDataService {
         headers: {
           'X-Internal-Service-Key': internalSecret,
         },
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
       });
 
       if (res.ok) {
         const body: any = await res.json();
         const data = body?.data || body;
         this.cache = data;
-        this.expiresAt = now + 5 * 1000;
+        this.expiresAt = now + 5 * 60 * 1000;
         return data;
       }
     } catch (err: any) {
