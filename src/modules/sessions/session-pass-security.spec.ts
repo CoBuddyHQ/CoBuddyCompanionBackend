@@ -95,10 +95,13 @@ describe('pending companion review synchronization', () => {
       update: jest.fn().mockResolvedValue({}),
     } };
     const service = new SessionsService(prisma as any, {} as any);
-    jest.spyOn(global, 'fetch').mockResolvedValue({ ok: false, status: 503 } as Response);
+    const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValue({ ok: false, status: 503 } as Response);
 
     await service.reconcilePendingAdminReviews();
 
+    const body = JSON.parse(String((fetchSpy.mock.calls[0][1] as RequestInit).body));
+    expect('text' in body).toBe(false);
+    expect(body.tagCodes).toEqual([]);
     expect(prisma.session.update).toHaveBeenCalledTimes(1);
     expect(prisma.session.update).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({ adminReviewSyncAttemptedAt: expect.any(Date) }),

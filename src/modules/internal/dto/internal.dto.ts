@@ -1,4 +1,4 @@
-import { IsString, IsNotEmpty, IsOptional, IsNumber, IsDateString, IsBoolean, Min, Max, IsIn } from 'class-validator';
+import { IsString, IsNotEmpty, IsOptional, IsNumber, IsDateString, IsBoolean, IsArray, Min, Max, IsIn } from 'class-validator';
 
 export class CreateInternalBookingRequestDto {
   @IsString()
@@ -154,9 +154,13 @@ export class CreateInternalReviewDto {
   @IsOptional()
   text?: string;
 
+  @IsArray()
+  @IsString({ each: true })
   @IsOptional()
   tags?: string[];
 
+  @IsArray()
+  @IsString({ each: true })
   @IsOptional()
   highlights?: string[];
 

@@ -14,14 +14,12 @@ import { WsJwtGuard } from '../../common/guards/ws-jwt.guard';
 import { PrismaService } from '../../prisma/prisma.service';
 import { getCompanionSocketIdentity } from '../../common/types/companion-socket';
 import { SessionsService } from './sessions.service';
+import { parseCorsOrigin } from '../../config/redis';
 
 @WebSocketGateway({
   namespace: '/sessions',
   cors: {
-    origin: (process.env.CORS_ORIGIN || '')
-      .split(',')
-      .map((origin) => origin.trim())
-      .filter(Boolean),
+    origin: parseCorsOrigin(process.env.CORS_ORIGIN, process.env.NODE_ENV === 'production'),
     credentials: true,
   },
 })

@@ -109,13 +109,22 @@ export class SessionsService {
           data: { adminReviewSyncAttemptedAt: attemptedAt },
         });
         try {
+          const trimmedText =
+            typeof session.customerFeedback === 'string' && session.customerFeedback.trim().length > 0
+              ? session.customerFeedback.trim()
+              : undefined;
+          const tagCodes = Array.isArray(session.customerRatingHighlights)
+            ? session.customerRatingHighlights.filter(
+                (t: unknown): t is string => typeof t === 'string' && t.trim().length > 0,
+              )
+            : [];
           await this.notifyAdminBackendOfReview({
             bookingId: session.requestId || session.id,
             byCompanionId: session.companionId,
             toCustomerId: session.customerId,
             rating: session.customerRating,
-            text: session.customerFeedback,
-            tagCodes: session.customerRatingHighlights,
+            ...(trimmedText !== undefined ? { text: trimmedText } : {}),
+            tagCodes,
           });
           await this.prisma.session.update({
             where: { id: session.id },
@@ -571,13 +580,18 @@ export class SessionsService {
     }).catch(() => {});
 
     // Notify Admin Backend (S2S)
+    const trimmedFeedback =
+      typeof feedback === 'string' && feedback.trim().length > 0 ? feedback.trim() : undefined;
+    const tagCodes = Array.isArray(highlights)
+      ? highlights.filter((t: unknown): t is string => typeof t === 'string' && t.trim().length > 0)
+      : [];
     void this.notifyAdminBackendOfReview({
       bookingId,
       byCompanionId: companionId,
       toCustomerId: session.customerId,
       rating,
-      text: feedback,
-      tagCodes: highlights,
+      ...(trimmedFeedback !== undefined ? { text: trimmedFeedback } : {}),
+      tagCodes,
     }).then(() => this.prisma.session.update({
       where: { id: sessionId },
       data: { adminReviewSyncedAt: new Date() },

@@ -1,9 +1,13 @@
-import { Controller, Get, HttpStatus, ServiceUnavailableException } from '@nestjs/common';
+import { Controller, Get, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { PrismaService } from './prisma/prisma.service';
+import { RedisService, RedisHealthStatus } from './common/redis/redis.service';
 
 @Controller()
 export class AppController {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly redisService?: RedisService,
+  ) {}
 
   @Get()
   getRoot() {
@@ -18,22 +22,42 @@ export class AppController {
   }
 
   @Get('health')
-
   async getHealth() {
-    let dbStatus = 'disconnected';
-    let isHealthy = false;
+    return this.buildReadinessReport();
+  }
+
+  @Get('health/ready')
+  async getReadiness() {
+    return this.buildReadinessReport();
+  }
+
+  private async buildReadinessReport() {
+    let dbStatus: 'connected' | 'disconnected' = 'disconnected';
+    let isDbHealthy = false;
 
     try {
       await this.prisma.$queryRaw`SELECT 1`;
       dbStatus = 'connected';
-      isHealthy = true;
+      isDbHealthy = true;
     } catch {
       dbStatus = 'disconnected';
     }
 
+    const redisStatus: RedisHealthStatus = this.redisService
+      ? await this.redisService.ping()
+      : 'not_configured';
+    const isRedisRequired =
+      process.env.NODE_ENV === 'production' || Boolean(process.env.REDIS_URL?.trim());
+    const isRedisHealthy = isRedisRequired
+      ? redisStatus === 'connected'
+      : redisStatus !== 'disconnected';
+
+    const isHealthy = isDbHealthy && isRedisHealthy;
+
     const payload = {
       status: isHealthy ? 'ok' : 'unhealthy',
       database: dbStatus,
+      redis: redisStatus,
       uptime: process.uptime(),
       timestamp: new Date().toISOString(),
       service: 'cobuddy-companion-backend',

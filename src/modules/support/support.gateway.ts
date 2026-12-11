@@ -13,14 +13,12 @@ import { UseGuards, Logger } from '@nestjs/common';
 import { WsJwtGuard } from '../../common/guards/ws-jwt.guard';
 import { SupportService } from './support.service';
 import { getCompanionSocketIdentity } from '../../common/types/companion-socket';
+import { parseCorsOrigin } from '../../config/redis';
 
 @WebSocketGateway({
   namespace: '/support',
   cors: {
-    origin: (process.env.CORS_ORIGIN || '')
-      .split(',')
-      .map((origin) => origin.trim())
-      .filter(Boolean),
+    origin: parseCorsOrigin(process.env.CORS_ORIGIN, process.env.NODE_ENV === 'production'),
     credentials: true,
   },
 })

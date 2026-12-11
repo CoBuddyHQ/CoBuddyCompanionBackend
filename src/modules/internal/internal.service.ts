@@ -223,12 +223,34 @@ export class InternalService {
     });
 
     const targetSessionId = session?.id || dto.sessionId || dto.bookingId;
-    const category = session?.category || 'cafe_conversation';
+    const VALID_CATEGORIES = new Set([
+      'cafe_conversation',
+      'city_walk',
+      'art_culture',
+      'food_experience',
+      'shopping_assistance',
+      'events',
+      'business_networking',
+      'bookstore',
+      'wellness_walk',
+      'movies',
+    ]);
+    const rawCategory = String(session?.category || 'cafe_conversation').trim().toLowerCase();
+    const category = VALID_CATEGORIES.has(rawCategory) ? rawCategory : 'cafe_conversation';
     const sessionDate = session?.scheduledStart || new Date();
     const durationMinutes = session?.durationMinutes || 60;
     const customerInitials = dto.customerInitials || session?.customerInitials || 'C.U.';
-    const highlights = dto.highlights || dto.tags || [];
-    const comment = dto.comment || dto.text || '';
+    const highlights = Array.isArray(dto.highlights)
+      ? dto.highlights
+      : Array.isArray(dto.tags)
+        ? dto.tags
+        : [];
+    const comment =
+      typeof dto.comment === 'string' && dto.comment.trim()
+        ? dto.comment.trim()
+        : typeof dto.text === 'string' && dto.text.trim()
+          ? dto.text.trim()
+          : '';
     const ratingInt = Math.max(1, Math.min(5, Math.round(Number(dto.rating) || 5)));
 
     // Upsert the review in companion DB

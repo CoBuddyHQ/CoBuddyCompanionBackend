@@ -9,6 +9,8 @@ import { HttpExceptionFilter } from './common/filters/http-exception.filter';
 import { ResponseInterceptor } from './common/interceptors/response.interceptor';
 import { LoggingInterceptor } from './common/interceptors/logging.interceptor';
 import { PrismaService } from './prisma/prisma.service';
+import { RedisIoAdapter } from './common/adapters/redis-io.adapter';
+import { isValidRedisUrl, parseCorsOrigin } from './config/redis';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const compression = require('compression');
 import helmet from 'helmet';
@@ -36,11 +38,17 @@ function validateEnvironment(): void {
     if (process.env.OTP_TEST_BYPASS_ENABLED === 'true') {
       invalidProductionConfig.push('OTP_TEST_BYPASS_ENABLED must be false');
     }
+    if (!isValidRedisUrl(process.env.REDIS_URL)) {
+      invalidProductionConfig.push('REDIS_URL must be a valid redis:// or rediss:// URL');
+    }
     if (!process.env.INTERNAL_SERVICE_SECRET) {
       invalidProductionConfig.push('INTERNAL_SERVICE_SECRET is required');
     }
     if (!process.env.ADMIN_API_URL) {
       invalidProductionConfig.push('ADMIN_API_URL is required for live customer campaigns');
+    }
+    if (!process.env.CUSTOMER_API_URL) {
+      invalidProductionConfig.push('CUSTOMER_API_URL is required for live customer messaging and sync');
     }
     if (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET) {
       invalidProductionConfig.push('RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET are required for production payout processing');
@@ -80,6 +88,10 @@ async function bootstrap() {
     rawBody: true,
   });
 
+  const redisIoAdapter = new RedisIoAdapter(app, 'companion:socket.io');
+  await redisIoAdapter.connectToRedis(process.env.REDIS_URL);
+  app.useWebSocketAdapter(redisIoAdapter);
+
   // ── SHUTDOWN HOOKS ────────────────────────────────────────────────────────
   app.enableShutdownHooks();
 
@@ -88,16 +100,14 @@ async function bootstrap() {
   app.use(compression());
 
   // ── CORS ──────────────────────────────────────────────────────────────────
-  const allowedOrigins = process.env.CORS_ORIGIN
-    ? process.env.CORS_ORIGIN.split(',').map(o => o.trim())
-    : (isProd ? [] : ['*']);
+  const corsOrigin = parseCorsOrigin(process.env.CORS_ORIGIN, isProd);
 
-  if (isProd && allowedOrigins.length === 0) {
+  if (isProd && Array.isArray(corsOrigin) && corsOrigin.length === 0) {
     logger.warn('⚠️  CORS_ORIGIN is not set in production — all cross-origin requests will be blocked.');
   }
 
   app.enableCors({
-    origin: allowedOrigins.length === 1 && allowedOrigins[0] === '*' ? '*' : allowedOrigins,
+    origin: corsOrigin,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     credentials: true,
   });
@@ -114,6 +124,7 @@ async function bootstrap() {
     exclude: [
       { path: '', method: RequestMethod.GET },
       { path: 'health', method: RequestMethod.GET },
+      { path: 'health/ready', method: RequestMethod.GET },
       { path: 'uploads/public/(.*)', method: RequestMethod.GET },
     ],
   });
