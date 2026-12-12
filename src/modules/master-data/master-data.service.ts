@@ -87,6 +87,34 @@ const CATEGORY_ALIAS_MAP: Record<string, Category> = {
   tech_professional_networking: Category.business_networking,
 };
 
+const DEFAULT_INTERESTS = [
+  { id: 'INT-1', name: { en: 'Italian Cuisine' }, categoryType: 'CUISINE', multiplier: 1.0, active: true },
+  { id: 'INT-2', name: { en: 'Museums' }, categoryType: 'ACTIVITY', multiplier: 1.2, active: true },
+  { id: 'INT-3', name: { en: 'Cafe Hopping' }, categoryType: 'ACTIVITY', multiplier: 1.0, active: true },
+  { id: 'INT-4', name: { en: 'Movies' }, categoryType: 'ACTIVITY', multiplier: 1.0, active: true },
+  { id: 'INT-5', name: { en: 'Concerts' }, categoryType: 'ACTIVITY', multiplier: 1.5, active: true },
+  { id: 'INT-6', name: { en: 'Parks' }, categoryType: 'ACTIVITY', multiplier: 1.0, active: true },
+  { id: 'INT-7', name: { en: 'Sightseeing' }, categoryType: 'ACTIVITY', multiplier: 1.2, active: true },
+  { id: 'INT-8', name: { en: 'Clubbing' }, categoryType: 'ACTIVITY', multiplier: 1.5, active: true },
+  { id: 'INT-9', name: { en: 'Art Galleries' }, categoryType: 'ACTIVITY', multiplier: 1.2, active: true },
+  { id: 'INT-10', name: { en: 'Hiking' }, categoryType: 'ACTIVITY', multiplier: 1.5, active: true },
+  { id: 'INT-11', name: { en: 'Board Games' }, categoryType: 'ACTIVITY', multiplier: 1.0, active: true },
+  { id: 'INT-12', name: { en: 'Karaoke' }, categoryType: 'ACTIVITY', multiplier: 1.2, active: true },
+  { id: 'INT-13', name: { en: 'Gaming' }, categoryType: 'ACTIVITY', multiplier: 1.0, active: true },
+];
+
+const DEFAULT_LANGUAGES = [
+  'English', 'Hindi', 'Hinglish', 'Bengali', 'Marathi', 'Telugu', 'Tamil',
+  'Gujarati', 'Urdu', 'Kannada', 'Odia', 'Malayalam', 'Punjabi', 'French', 'Spanish',
+].map((name) => ({ id: name.toLowerCase(), code: name.toLowerCase(), name, active: true }));
+
+const DEFAULT_KYC_DOC_TYPES = [
+  { code: 'AADHAAR', label: { en: 'Aadhaar Card' }, requiresBackDoc: true, active: true },
+  { code: 'DRIVING_LICENSE', label: { en: 'Driving Licence' }, requiresBackDoc: true, active: true },
+  { code: 'VOTER_ID', label: { en: 'Voter ID' }, requiresBackDoc: true, active: true },
+  { code: 'PASSPORT', label: { en: 'Passport' }, requiresBackDoc: false, active: true },
+];
+
 @Injectable()
 export class MasterDataService {
   private readonly logger = new Logger(MasterDataService.name);
@@ -168,7 +196,16 @@ export class MasterDataService {
 
       if (res.ok) {
         const body: any = await res.json();
-        const data = body?.data || body;
+        const raw = body?.data || body;
+        const data = {
+          ...raw,
+          interests: Array.isArray(raw?.interests) && raw.interests.length > 0 ? raw.interests : DEFAULT_INTERESTS,
+          languages: Array.isArray(raw?.languages) && raw.languages.length > 0 ? raw.languages : DEFAULT_LANGUAGES,
+          kycDocumentTypes:
+            Array.isArray(raw?.kycDocumentTypes) && raw.kycDocumentTypes.length > 0
+              ? raw.kycDocumentTypes
+              : DEFAULT_KYC_DOC_TYPES,
+        };
         this.cache = data;
         this.expiresAt = now + 5 * 60 * 1000;
         return data;
@@ -184,8 +221,9 @@ export class MasterDataService {
     return {
       cities: [],
       areas: [],
-      interests: [],
-      languages: [],
+      interests: DEFAULT_INTERESTS,
+      languages: DEFAULT_LANGUAGES,
+      kycDocumentTypes: DEFAULT_KYC_DOC_TYPES,
     };
   }
 
