@@ -68,3 +68,31 @@ describe('InternalService extension safety boundary', () => {
     expect(prisma.earningsTransaction.create).not.toHaveBeenCalled();
   });
 });
+
+describe('InternalService companion reactivation boundary', () => {
+  it('clears deletedAt when admin restores companion to active status', async () => {
+    const prisma = {
+      companion: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'comp-1',
+          accountStatus: 'deleted',
+          deletedAt: new Date('2026-12-01T00:00:00Z'),
+        }),
+        update: jest.fn().mockResolvedValue({
+          id: 'comp-1',
+          accountStatus: 'active',
+          deletedAt: null,
+        }),
+      },
+    };
+    const service = new InternalService(prisma as any, {} as any);
+
+    const res = await service.updateBanStatus('comp-1', { isBanned: false });
+
+    expect(res.accountStatus).toBe('active');
+    expect(prisma.companion.update).toHaveBeenCalledWith({
+      where: { id: 'comp-1' },
+      data: { accountStatus: 'active', deletedAt: null },
+    });
+  });
+});

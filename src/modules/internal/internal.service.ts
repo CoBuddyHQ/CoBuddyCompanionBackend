@@ -620,6 +620,7 @@ export class InternalService {
       where: { id: targetId },
       data: {
         accountStatus: newStatus,
+        ...(payload.isBanned ? {} : { deletedAt: null }),
       },
     });
 
