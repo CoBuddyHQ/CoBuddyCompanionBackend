@@ -185,8 +185,12 @@ export class SessionsService {
 
   // ── GET /companion/sessions/:sessionId ────────────────────────────────────
   async getSession(companionId: string, sessionId: string) {
+    const cleanId = (sessionId || '').trim();
     const session = await this.prisma.session.findFirst({
-      where: { id: sessionId, companionId },
+      where: {
+        companionId,
+        OR: [{ id: cleanId }, { requestId: cleanId }],
+      },
       include: { request: { select: { paymentStatus: true } } },
     });
     if (!session) throw new NotFoundException('Session not found');
@@ -195,8 +199,12 @@ export class SessionsService {
 
   // ── GET /companion/sessions/:sessionId/pass ───────────────────────────────
   async getSessionPass(companionId: string, sessionId: string) {
+    const cleanId = (sessionId || '').trim();
     const session = await this.prisma.session.findFirst({
-      where: { id: sessionId, companionId },
+      where: {
+        companionId,
+        OR: [{ id: cleanId }, { requestId: cleanId }],
+      },
     });
     if (!session) throw new NotFoundException('Session not found');
     return {
@@ -219,10 +227,10 @@ export class SessionsService {
     this.guardTransition(session.status, 'pre_arrival');
 
     const updated = await this.prisma.session.update({
-      where: { id: sessionId },
+      where: { id: session.id },
       data: { status: 'pre_arrival' },
     });
-    this.logger.log(`Session ${sessionId} → pre_arrival`);
+    this.logger.log(`Session ${session.id} → pre_arrival`);
     return this.toSessionResponse(updated);
   }
 
@@ -235,13 +243,13 @@ export class SessionsService {
     this.guardTransition(session.status, 'checked_in');
 
     const updated = await this.prisma.session.update({
-      where: { id: sessionId },
+      where: { id: session.id },
       data: { status: 'checked_in', checkInTime: new Date() },
     });
-    this.logger.log(`Companion ${companionId} checked in to session ${sessionId}`);
+    this.logger.log(`Companion ${companionId} checked in to session ${session.id}`);
 
     // Create notification record
-    await this.createNotification(companionId, 'session', 'Checked In at Venue', `You checked in at ${session.venueName}. Greet your customer!`, { sessionId });
+    await this.createNotification(companionId, 'session', 'Checked In at Venue', `You checked in at ${session.venueName}. Greet your customer!`, { sessionId: session.id });
 
     return this.toSessionResponse(updated);
   }
@@ -274,7 +282,7 @@ export class SessionsService {
     const sessionStartTime = new Date();
 
     const updated = await this.prisma.session.update({
-      where: { id: sessionId },
+      where: { id: session.id },
       data: {
         status: 'active',
         checkInTime: sessionStartTime,
@@ -286,7 +294,7 @@ export class SessionsService {
       companionId, 'session',
       'Session Started! 🎉',
       `Your session with ${session.customerInitials} is now active. Have a great time!`,
-      { sessionId },
+      { sessionId: session.id },
     );
 
     // S2S cross-backend sync to Customer Backend
@@ -319,7 +327,7 @@ export class SessionsService {
     this.guardTransition(session.status, 'active');
 
     const updated = await this.prisma.session.update({
-      where: { id: sessionId },
+      where: { id: session.id },
       data: {
         status: 'active',
         checkInTime: session.checkInTime ?? new Date(),
@@ -361,7 +369,7 @@ export class SessionsService {
     const nextEnd = new Date(baseEnd.getTime() + extraMinutes * 60 * 1000);
 
     const updated = await this.prisma.session.update({
-      where: { id: sessionId },
+      where: { id: session.id },
       data: {
         status: 'active',
         durationMinutes: currentDuration + extraMinutes,
@@ -403,7 +411,7 @@ export class SessionsService {
 
     const confirmed = Number(session.estimatedTotal);
     const updated = await this.prisma.session.update({
-      where: { id: sessionId },
+      where: { id: session.id },
       data: {
         status: 'completed',
         checkOutTime: new Date(),
@@ -413,7 +421,7 @@ export class SessionsService {
       },
     });
 
-    await this._finalizeEarnings(companionId, sessionId, confirmed, session);
+    await this._finalizeEarnings(companionId, session.id, confirmed, session);
 
     // S2S cross-backend sync to Customer Backend
     if (session.requestId) {
@@ -436,7 +444,7 @@ export class SessionsService {
 
     const cancelReasonFull = details ? `${reason}: ${details}` : reason;
     const updated = await this.prisma.session.update({
-      where: { id: sessionId },
+      where: { id: session.id },
       data: {
         status: 'cancelled',
         cancelReason: cancelReasonFull,
@@ -448,10 +456,10 @@ export class SessionsService {
       companionId, 'session',
       'Session Cancelled',
       `Your session with ${session.customerInitials} has been cancelled. Reason: ${reason}`,
-      { sessionId },
+      { sessionId: session.id },
     );
 
-    this.logger.log(`Session ${sessionId} cancelled by companion ${companionId}`);
+    this.logger.log(`Session ${session.id} cancelled by companion ${companionId}`);
 
     // S2S cross-backend sync to Customer Backend
     if (session.requestId) {
@@ -484,7 +492,7 @@ export class SessionsService {
     this.guardTransition(session.status, 'no_show');
 
     const updated = await this.prisma.session.update({
-      where: { id: sessionId },
+      where: { id: session.id },
       data: { status: 'no_show', noShowAt: new Date() },
     });
 
@@ -492,7 +500,7 @@ export class SessionsService {
       companionId, 'session',
       'Customer No-Show Reported',
       `No-show reported for your session at ${session.venueName}. Our team will review within 24h.`,
-      { sessionId },
+      { sessionId: session.id },
     );
 
     return this.toSessionResponse(updated);
@@ -509,7 +517,7 @@ export class SessionsService {
 
     const confirmed = Number(session.estimatedTotal);
     const updated = await this.prisma.session.update({
-      where: { id: sessionId },
+      where: { id: session.id },
       data: {
         status: 'completed',
         checkOutTime: new Date(),
@@ -518,7 +526,7 @@ export class SessionsService {
       },
     });
 
-    await this._finalizeEarnings(companionId, sessionId, confirmed, session);
+    await this._finalizeEarnings(companionId, session.id, confirmed, session);
 
     // S2S cross-backend sync to Customer Backend
     if (session.requestId) {
@@ -533,7 +541,7 @@ export class SessionsService {
 
   // ── POST /companion/sessions/:sessionId/notes ─────────────────────────────
   async saveNotes(companionId: string, sessionId: string, notes: string = '', mood?: string, tags?: string[]) {
-    await this.findSessionOrThrow(companionId, sessionId);
+    const session = await this.findSessionOrThrow(companionId, sessionId);
 
     let finalNotes = (notes ?? '').trim();
     if (mood || (tags && tags.length > 0)) {
@@ -543,7 +551,7 @@ export class SessionsService {
     }
 
     const updated = await this.prisma.session.update({
-      where: { id: sessionId },
+      where: { id: session.id },
       data: { notes: finalNotes },
     });
     return this.toSessionResponse(updated);
@@ -560,7 +568,7 @@ export class SessionsService {
     if (rating < 1 || rating > 5) throw new BadRequestException('Rating must be 1–5');
     const session = await this.findSessionOrThrow(companionId, sessionId);
     await this.prisma.session.update({
-      where: { id: sessionId },
+      where: { id: session.id },
       data: {
         customerRating: rating,
         customerFeedback: feedback,
@@ -569,7 +577,7 @@ export class SessionsService {
       },
     });
 
-    const bookingId = session.requestId || sessionId;
+    const bookingId = session.requestId || session.id;
 
     // Notify Customer Backend (S2S)
     await this.notifyCustomerBackendOfSessionUpdate(bookingId, {
@@ -593,7 +601,7 @@ export class SessionsService {
       ...(trimmedFeedback !== undefined ? { text: trimmedFeedback } : {}),
       tagCodes,
     }).then(() => this.prisma.session.update({
-      where: { id: sessionId },
+      where: { id: session.id },
       data: { adminReviewSyncedAt: new Date() },
     })).catch(() => {
       this.logger.warn('Companion rating is queued for Admin sync retry.');
@@ -624,7 +632,7 @@ export class SessionsService {
             'Content-Type': 'application/json',
             'X-Internal-Service-Key': internalSecret,
           },
-          signal: AbortSignal.timeout(5000),
+          signal: AbortSignal.timeout(12000),
         },
       );
 
@@ -645,7 +653,7 @@ export class SessionsService {
           headers: {
             'X-Internal-Service-Key': internalSecret,
           },
-          signal: AbortSignal.timeout(5000),
+          signal: AbortSignal.timeout(12000),
         },
       );
 
@@ -665,6 +673,7 @@ export class SessionsService {
         : [];
       return rawList.map((m: any) => ({
         id: m.id,
+        clientMessageId: m.clientMessageId,
         conversationId,
         senderId: m.senderId,
         senderType: m.senderType,
@@ -682,11 +691,40 @@ export class SessionsService {
     }
   }
 
-  async sendChatMessage(companionId: string, sessionId: string, text: string, clientMessageId?: string) {
+  async sendChatMessage(
+    companionId: string,
+    sessionId: string,
+    input:
+      | string
+      | {
+          text?: string;
+          attachmentUrl?: string;
+          attachmentType?: string;
+          clientMessageId?: string;
+        },
+    optionsOrClientId?: string | { clientMessageId?: string; skipGatewayEmit?: boolean },
+  ) {
+    const opts = typeof optionsOrClientId === 'string'
+      ? { clientMessageId: optionsOrClientId }
+      : (optionsOrClientId || {});
+    const skipGatewayEmit = !!opts.skipGatewayEmit;
     const session = await this.findSessionOrThrow(companionId, sessionId);
-    if (!['upcoming', 'checked_in', 'active'].includes(session.status)) {
+    if (!['upcoming', 'pre_arrival', 'checked_in', 'active', 'extending'].includes(session.status)) {
       throw new BadRequestException('Session is not active for messaging');
     }
+    const payload = typeof input === 'string' ? { text: input, clientMessageId: opts.clientMessageId } : (input || {});
+    const text = payload.text?.trim() || (payload.attachmentUrl ? '[Attachment]' : '');
+    const attachmentUrl = payload.attachmentUrl?.trim() || undefined;
+    const attachmentType = payload.attachmentType?.trim() || (attachmentUrl ? 'image' : undefined);
+    const clientMessageId =
+      payload.clientMessageId ||
+      opts.clientMessageId ||
+      `comp_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+
+    if (!text && !attachmentUrl) {
+      throw new BadRequestException('Message text or attachment is required');
+    }
+
     const bookingId = session.requestId || session.id;
     const customerBackendUrl = (process.env.CUSTOMER_API_URL || 'http://customer-backend:4002').replace(/\/+$/, '');
     const internalSecret = process.env.INTERNAL_SERVICE_SECRET;
@@ -704,7 +742,7 @@ export class SessionsService {
           'Content-Type': 'application/json',
           'X-Internal-Service-Key': internalSecret,
         },
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
       },
     );
 
@@ -727,9 +765,11 @@ export class SessionsService {
         },
         body: JSON.stringify({
           text,
-          clientMessageId: clientMessageId || `comp_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+          attachmentUrl,
+          attachmentType,
+          clientMessageId,
         }),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
       },
     );
 
@@ -742,17 +782,20 @@ export class SessionsService {
     const savedMsg = savedMsgRaw.data || savedMsgRaw;
     const resultMsg = {
       id: savedMsg.id,
+      clientMessageId: savedMsg.clientMessageId || clientMessageId,
       conversationId,
       senderId: companionId,
       senderType: 'companion',
+      sender: 'companion',
       text: savedMsg.text,
-      attachmentUrl: savedMsg.attachmentUrl,
+      attachmentUrl: savedMsg.attachmentUrl || attachmentUrl,
+      attachmentType: savedMsg.attachmentType || attachmentType,
       timestamp: savedMsg.createdAt,
       createdAt: savedMsg.createdAt,
     };
 
-    if (this.sessionGateway) {
-      this.sessionGateway.emitToSession(sessionId, 'receive_message', resultMsg);
+    if (!skipGatewayEmit && this.sessionGateway) {
+      this.sessionGateway.emitToSession(session.id, 'receive_message', resultMsg);
     }
 
     return resultMsg;
@@ -760,9 +803,67 @@ export class SessionsService {
 
   async getCallToken(companionId: string, sessionId: string) {
     const session = await this.findSessionOrThrow(companionId, sessionId);
-    if (!['upcoming', 'checked_in', 'active'].includes(session.status)) throw new BadRequestException('Session is not active');
-    const callToken = Buffer.from(JSON.stringify({ sessionId, companionId, ts: Date.now() })).toString('base64url');
-    return { token: callToken, channel: `session-${sessionId}` };
+    if (!['upcoming', 'pre_arrival', 'checked_in', 'active', 'extending'].includes(session.status)) {
+      throw new BadRequestException('Session is not active');
+    }
+    const callToken = Buffer.from(JSON.stringify({ sessionId: session.id, companionId, ts: Date.now() })).toString('base64url');
+    return { token: callToken, channel: `session-${session.id}` };
+  }
+
+  async relayCallSignal(
+    companionId: string,
+    sessionId: string,
+    payload: { callId: string; event: string; data?: any },
+  ) {
+    if (!payload?.callId || !payload?.event) {
+      throw new BadRequestException('callId and event are required');
+    }
+    const session = await this.findSessionOrThrow(companionId, sessionId);
+    if (!['upcoming', 'pre_arrival', 'checked_in', 'active', 'extending'].includes(session.status)) {
+      throw new BadRequestException('Calls are only available on active or upcoming sessions');
+    }
+
+    const companion = await this.prisma.companion.findUnique({
+      where: { id: companionId },
+      select: { displayName: true },
+    });
+
+    const customerBackendUrl = (process.env.CUSTOMER_API_URL || 'http://customer-backend:4002').replace(/\/+$/, '');
+    const internalSecret = process.env.INTERNAL_SERVICE_SECRET;
+    if (!internalSecret) {
+      throw new ServiceUnavailableException('Call service is temporarily unconfigured');
+    }
+
+    const bookingId = session.requestId || session.id;
+    const signal = {
+      callId: payload.callId,
+      event: payload.event,
+      bookingId,
+      sessionId: session.id,
+      companionId,
+      customerId: session.customerId,
+      fromRole: 'companion',
+      fromId: companionId,
+      fromName: companion?.displayName || 'Companion',
+      data: payload.data ?? null,
+      timestamp: new Date().toISOString(),
+    };
+
+    const res = await fetch(`${customerBackendUrl}/api/v1/internal/chat/calls/relay`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Internal-Service-Key': internalSecret,
+      },
+      body: JSON.stringify({
+        customerId: session.customerId,
+        bookingId,
+        signal,
+      }),
+      signal: AbortSignal.timeout(12000),
+    });
+
+    return { relayed: res.ok, callId: payload.callId, event: payload.event };
   }
 
   async updateLocation(companionId: string, sessionId: string, lat: number, lng: number) {
@@ -789,8 +890,12 @@ export class SessionsService {
   }
 
   private async findSessionOrThrow(companionId: string, sessionId: string) {
+    const cleanId = (sessionId || '').trim();
     const session = await this.prisma.session.findFirst({
-      where: { id: sessionId, companionId },
+      where: {
+        companionId,
+        OR: [{ id: cleanId }, { requestId: cleanId }],
+      },
     });
     if (!session) throw new NotFoundException('Session not found');
     return session;
@@ -953,7 +1058,7 @@ export class SessionsService {
           'x-internal-service-key': internalToken,
         },
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
       });
       if (!res.ok) {
         this.logger.warn(`Failed to notify customer backend for booking ${bookingId}: ${res.status}`);
@@ -978,7 +1083,7 @@ export class SessionsService {
           'x-internal-service-key': internalToken,
         },
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
       });
       this.logger.log(`Synced session ${payload.bookingId} to Admin Backend as ${payload.status}`);
     } catch {
@@ -999,7 +1104,7 @@ export class SessionsService {
           'x-internal-service-key': internalToken,
         },
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
       });
       if (!response.ok) throw new Error(`Admin returned HTTP ${response.status}`);
       const envelope: unknown = await response.json();

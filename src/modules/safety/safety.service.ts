@@ -366,7 +366,7 @@ export class SafetyService {
         bookingId,
         reportRef: payload.reportRef,
       }),
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(12000),
     });
   }
 

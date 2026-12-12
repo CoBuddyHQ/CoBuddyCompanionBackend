@@ -40,10 +40,10 @@ export class UploadsService {
   async uploadFile(
     companionId: string,
     file: Express.Multer.File,
-    category: 'profile_photo' | 'gallery' | 'kyc_identity' | 'kyc_selfie' | 'kyc_address' | 'kyc_police' | 'evidence',
+    category: 'profile_photo' | 'gallery' | 'chat_media' | 'kyc_identity' | 'kyc_selfie' | 'kyc_address' | 'kyc_police' | 'evidence',
   ): Promise<{ url: string; key: string; size: number; mimeType: string }> {
     if (!file) throw new BadRequestException('No file provided');
-    const isPrivate = !['profile_photo', 'gallery'].includes(category);
+    const isPrivate = !['profile_photo', 'gallery', 'chat_media'].includes(category);
     validateUpload(file, !isPrivate);
     if (isPrivate && this.config.get('NODE_ENV') === 'production') {
       throw new ServiceUnavailableException('Private document storage is not configured');

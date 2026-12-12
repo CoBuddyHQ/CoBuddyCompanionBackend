@@ -96,7 +96,7 @@ async function bootstrap() {
   app.enableShutdownHooks();
 
   // ── SECURITY & COMPRESSION ────────────────────────────────────────────────
-  app.use(helmet());
+  app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
   app.use(compression());
 
   // ── CORS ──────────────────────────────────────────────────────────────────

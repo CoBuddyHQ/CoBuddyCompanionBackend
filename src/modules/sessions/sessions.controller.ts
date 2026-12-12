@@ -301,10 +301,22 @@ export class SessionsController {
   sendChatMessage(
     @CurrentCompanion() c: JwtPayload,
     @Param('sessionId') sessionId: string,
-    @Body() body: { text?: string; message?: string },
+    @Body()
+    body: {
+      text?: string;
+      message?: string;
+      attachmentUrl?: string;
+      attachmentType?: string;
+      clientMessageId?: string;
+    },
   ) {
-    const text = body?.text || body?.message || '';
-    return this.sessionsService.sendChatMessage(c.sub, sessionId, text);
+    const text = (body?.text ?? body?.message ?? '').trim();
+    return this.sessionsService.sendChatMessage(c.sub, sessionId, {
+      text,
+      attachmentUrl: body?.attachmentUrl,
+      attachmentType: body?.attachmentType,
+      clientMessageId: body?.clientMessageId,
+    });
   }
 
   @Post(':sessionId/call/token')
@@ -312,6 +324,30 @@ export class SessionsController {
   @ApiOperation({ summary: 'Get secure call token for VoIP' })
   getCallToken(@CurrentCompanion() c: JwtPayload, @Param('sessionId') sessionId: string) {
     return this.sessionsService.getCallToken(c.sub, sessionId);
+  }
+
+  @Post(':sessionId/call/signal')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Relay real-time voice call signal to customer' })
+  relayCallSignal(
+    @CurrentCompanion() c: JwtPayload,
+    @Param('sessionId') sessionId: string,
+    @Body()
+    body: {
+      callId: string;
+      event:
+        | 'call_initiate'
+        | 'call_ringing'
+        | 'call_accept'
+        | 'call_decline'
+        | 'call_end'
+        | 'webrtc_offer'
+        | 'webrtc_answer'
+        | 'webrtc_ice';
+      data?: any;
+    },
+  ) {
+    return this.sessionsService.relayCallSignal(c.sub, sessionId, body);
   }
 
   @Post(':sessionId/location')

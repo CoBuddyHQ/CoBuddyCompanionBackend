@@ -98,26 +98,48 @@ export class SessionGateway
   async handleMessage(
     @ConnectedSocket() client: Socket,
     @MessageBody()
-    payload: { sessionId: string; text: string; attachmentUrl?: string },
+    payload: {
+      sessionId: string;
+      text?: string;
+      attachmentUrl?: string;
+      attachmentType?: string;
+      clientMessageId?: string;
+    },
   ) {
     const companion = await this.assertSessionMember(
       client,
       payload?.sessionId,
     );
+    const trimmedText = typeof payload?.text === 'string' ? payload.text.trim() : '';
+    const trimmedUrl = typeof payload?.attachmentUrl === 'string' ? payload.attachmentUrl.trim() : undefined;
     if (
-      typeof payload.text !== 'string' ||
-      !payload.text.trim() ||
-      payload.text.length > 5000 ||
-      payload.attachmentUrl !== undefined
+      (!trimmedText && !trimmedUrl) ||
+      trimmedText.length > 5000 ||
+      (trimmedUrl &&
+        !trimmedUrl.startsWith('https://') &&
+        !trimmedUrl.startsWith('http://') &&
+        !trimmedUrl.startsWith('/uploads/') &&
+        !trimmedUrl.startsWith('/api/v1/uploads/'))
     ) {
       throw new WsException('Invalid session message');
     }
     const room = `session_${payload.sessionId}`;
 
-    const message = await this.sessionsService.sendChatMessage(
+    const sendArg =
+      trimmedUrl || payload?.clientMessageId || payload?.attachmentType
+        ? {
+            text: trimmedText || '[Attachment]',
+            attachmentUrl: trimmedUrl,
+            attachmentType: payload?.attachmentType,
+            clientMessageId: payload?.clientMessageId,
+          }
+        : trimmedText;
+
+    const message = await (this.sessionsService.sendChatMessage as any)(
       companion.sub,
       payload.sessionId,
-      payload.text.trim(),
+      sendArg,
+      { skipGatewayEmit: true },
     );
 
     this.server.to(room).emit('receive_message', message);

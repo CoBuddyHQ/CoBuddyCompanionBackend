@@ -140,7 +140,7 @@ export class DashboardService {
           Accept: 'application/json',
           'X-Internal-Service-Key': internalSecret,
         },
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
       });
       if (!res.ok) {
         throw new Error(`Admin announcement service responded with status ${res.status}`);

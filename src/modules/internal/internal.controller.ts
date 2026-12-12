@@ -135,4 +135,20 @@ export class InternalController {
   ) {
     return this.internalService.handleChatRelay(body);
   }
+
+  @Post('calls/relay')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Internal S2S voice call signal relay from Customer Backend' })
+  @ApiHeader({ name: 'X-Internal-Service-Key', required: true })
+  async handleCallRelay(
+    @Body()
+    body: {
+      companionId?: string;
+      bookingId?: string;
+      conversationId?: string;
+      signal: any;
+    },
+  ) {
+    return this.internalService.handleCallRelay(body);
+  }
 }

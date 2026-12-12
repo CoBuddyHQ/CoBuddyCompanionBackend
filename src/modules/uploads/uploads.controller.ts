@@ -157,4 +157,18 @@ export class UploadsController {
   async uploadEvidence(@CurrentCompanion() c: JwtPayload, @UploadedFile() file: Express.Multer.File) {
     return this.uploadsService.uploadFile(c.sub, file, 'evidence');
   }
+
+  /**
+   * POST /companion/uploads/chat — Endpoints.UPLOADS.CHAT_MEDIA
+   * Public chat media attachment so both Customer and Companion apps can preview images cleanly.
+   */
+  @Post('chat')
+  @HttpCode(HttpStatus.OK)
+  @UseInterceptors(FileInterceptor('photo', { storage: upload, limits: { fileSize: 10 * 1024 * 1024, files: 1 } }))
+  @ApiConsumes('multipart/form-data')
+  @ApiOperation({ summary: 'Upload public chat photo attachment' })
+  @ApiBody({ schema: { type: 'object', properties: { photo: { type: 'string', format: 'binary' } } } })
+  async uploadChatMedia(@CurrentCompanion() c: JwtPayload, @UploadedFile() file: Express.Multer.File) {
+    return this.uploadsService.uploadFile(c.sub, file, 'chat_media');
+  }
 }

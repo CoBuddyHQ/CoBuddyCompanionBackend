@@ -766,6 +766,7 @@ export class InternalService {
     if (session && this.sessionGateway) {
       this.sessionGateway.emitToSession(session.id, 'receive_message', {
         id: body.message.id,
+        clientMessageId: body.message.clientMessageId,
         conversationId: body.conversationId,
         senderId: body.message.senderId,
         senderType: body.message.senderType,
@@ -794,5 +795,40 @@ export class InternalService {
 
     this.logger.warn(`[S2S Chat Relay] No session found matching bookingId ${body.bookingId}`);
     return { success: false, reason: 'Session not found' };
+  }
+
+  // ── S2S: Inbound Voice Call Signal Relay from Customer Backend ──
+  async handleCallRelay(body: {
+    companionId?: string;
+    bookingId?: string;
+    conversationId?: string;
+    signal: any;
+  }) {
+    if (!body?.signal) {
+      throw new BadRequestException('signal is required');
+    }
+    const session = body.bookingId
+      ? await this.prisma.session.findFirst({
+          where: { OR: [{ requestId: body.bookingId }, { id: body.bookingId }] },
+          select: { id: true, companionId: true, customerInitials: true },
+        })
+      : null;
+
+    const companionId = session?.companionId || body.companionId;
+    if (!companionId) {
+      return { delivered: false, reason: 'Target companion not resolved' };
+    }
+
+    const enrichedSignal = {
+      ...body.signal,
+      sessionId: session?.id || body.signal.sessionId || body.bookingId,
+      fromName: body.signal.fromName || session?.customerInitials || 'Customer',
+    };
+
+    this.notificationsGateway?.emitCallSignal?.(companionId, enrichedSignal);
+    if (session?.id && this.sessionGateway) {
+      this.sessionGateway.emitToSession(session.id, 'call_signal', enrichedSignal);
+    }
+    return { delivered: true, companionId, sessionId: session?.id, event: enrichedSignal.event };
   }
 }
