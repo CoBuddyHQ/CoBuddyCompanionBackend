@@ -1,4 +1,4 @@
-import { BadRequestException, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcrypt';
@@ -116,5 +116,25 @@ describe('Companion AuthService OTP delivery and QA authorization', () => {
     if (state === 'locked') challenge.attempts = 100;
     await expect(service.verifyOtp({ phone: testPhone, otp: QA_TEST_OTP })).rejects.toBeInstanceOf(BadRequestException);
     expect(prisma.companion.findUnique).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['deleted', { accountStatus: 'deleted', deletedAt: null }, 'deleted'],
+    ['soft-deleted timestamp', { accountStatus: 'active', deletedAt: new Date() }, 'deleted'],
+    ['suspended', { accountStatus: 'suspended', deletedAt: null }, 'suspended'],
+    ['deactivated', { accountStatus: 'deactivated', deletedAt: null }, 'deactivated'],
+  ] as const)('rejects inactive companion accounts (%s) during verifyOtp without issuing tokens', async (_label, companionPatch, expectedWord) => {
+    enableQa();
+    await storeChallenge(QA_TEST_OTP);
+    prisma.companion.findUnique.mockResolvedValue({
+      id: 'qa-companion',
+      phone: testPhone,
+      termsAccepted: true,
+      ...companionPatch,
+    });
+    const rejection = service.verifyOtp({ phone: testPhone, otp: QA_TEST_OTP });
+    await expect(rejection).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(rejection).rejects.toThrow(expectedWord);
+    expect(prisma.refreshToken.create).not.toHaveBeenCalled();
   });
 });

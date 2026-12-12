@@ -2,6 +2,7 @@ import {
   Injectable,
   BadRequestException,
   UnauthorizedException,
+  ForbiddenException,
   ConflictException,
   ServiceUnavailableException,
   Logger,
@@ -102,7 +103,17 @@ export class AuthService {
     let companion = await this.prisma.companion.findUnique({ where: { phone: dto.phone } });
     const isNewCompanion = !companion;
 
-    if (!companion) {
+    if (companion) {
+      if (companion.deletedAt || companion.accountStatus === 'deleted') {
+        throw new ForbiddenException('This companion account has been deleted. Please contact support.');
+      }
+      if (companion.accountStatus === 'suspended') {
+        throw new ForbiddenException('This companion account is temporarily suspended. Please contact support.');
+      }
+      if (companion.accountStatus === 'deactivated') {
+        throw new ForbiddenException('This companion account is deactivated. Please contact support to reactivate.');
+      }
+    } else {
       companion = await this.prisma.companion.create({
         data: { phone: dto.phone, countryCode: dto.phone.startsWith('+91') ? '+91' : '+1' },
       });
