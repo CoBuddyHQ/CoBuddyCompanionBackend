@@ -4,6 +4,7 @@ import { InternalCompanionQueryDto } from './dto/internal.dto';
 import { NotificationsGateway } from '../notifications/notifications.gateway';
 import { SessionGateway } from '../sessions/session.gateway';
 import { MasterDataService } from '../master-data/master-data.service';
+import { recordPendingCompanionCallSignal } from '../sessions/call-ice.util';
 
 @Injectable()
 export class InternalService {
@@ -825,6 +826,7 @@ export class InternalService {
       fromName: body.signal.fromName || session?.customerInitials || 'Customer',
     };
 
+    recordPendingCompanionCallSignal(companionId, enrichedSignal);
     this.notificationsGateway?.emitCallSignal?.(companionId, enrichedSignal);
     if (session?.id && this.sessionGateway) {
       this.sessionGateway.emitToSession(session.id, 'call_signal', enrichedSignal);

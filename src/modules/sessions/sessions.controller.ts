@@ -125,6 +125,20 @@ export class SessionsController {
     return this.sessionsService.getHistory(c.sub, Number(page), Number(limit));
   }
 
+  /** GET /companion/sessions/calls/ice-servers */
+  @Get('calls/ice-servers')
+  @ApiOperation({ summary: 'Get WebRTC STUN/TURN ICE server configuration' })
+  getIceServers() {
+    return this.sessionsService.getIceServers();
+  }
+
+  /** GET /companion/sessions/calls/pending */
+  @Get('calls/pending')
+  @ApiOperation({ summary: 'Recover active incoming call if socket missed call_initiate' })
+  getPendingIncomingCall(@CurrentCompanion() c: JwtPayload) {
+    return this.sessionsService.getPendingIncomingCall(c.sub);
+  }
+
   /** GET /companion/sessions/:sessionId — Endpoints.SESSIONS.DETAIL */
   @Get(':sessionId')
   @ApiOperation({ summary: 'Get session details' })
@@ -340,6 +354,7 @@ export class SessionsController {
         | 'call_ringing'
         | 'call_accept'
         | 'call_decline'
+        | 'call_busy'
         | 'call_end'
         | 'webrtc_offer'
         | 'webrtc_answer'

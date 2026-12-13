@@ -103,11 +103,13 @@ export class UploadsService {
     let url: string;
     let finalKey = fileKey;
     const uploadId = crypto.randomUUID();
+    let storedLocal = false;
 
     if (isPrivate) {
       finalKey = `private/${fileKey}`;
       await this.saveLocally(file, finalKey);
       url = `/api/v1/companion/uploads/files/${uploadId}`;
+      storedLocal = true;
     } else {
       let uploadedViaCloud = false;
       if (this.isCloudinaryConfigured) {
@@ -129,20 +131,24 @@ export class UploadsService {
         if (this.config.get('AWS_ACCESS_KEY_ID') && this.config.get('AWS_SECRET_ACCESS_KEY')) {
           url = await this.uploadToS3(file, fileKey);
         } else {
-          const base =
+          const rawBase =
             this.config.get<string>('PUBLIC_MEDIA_BASE_URL') ||
-            (this.config.get('NODE_ENV') !== 'production' ? 'http://10.0.2.2:4401' : null);
-          if (!base || !/^https?:\/\//.test(base)) {
+            (this.config.get('NODE_ENV') !== 'production' ? 'http://10.0.2.2:4001' : null);
+          if (!rawBase || !/^https?:\/\//.test(rawBase)) {
             throw new ServiceUnavailableException('PUBLIC_MEDIA_BASE_URL is required for local public uploads');
           }
+          const normalizedBase = rawBase.includes('.azurewebsites.net')
+            ? rawBase.replace(/^http:\/\//i, 'https://')
+            : rawBase;
           finalKey = `public/${fileKey}`;
           const relativeUrl = await this.saveLocally(file, finalKey);
-          url = `${base.replace(/\/+$/, '')}${relativeUrl}`;
+          url = `${normalizedBase.replace(/\/+$/, '')}${relativeUrl}`;
+          storedLocal = true;
         }
       }
     }
 
-    // Track upload in DB
+    // Track upload in DB (persist binary fallback whenever stored on local/ephemeral container disk)
     await this.prisma.uploadedFile.create({
       data: {
         id: uploadId,
@@ -153,6 +159,7 @@ export class UploadsService {
         originalName: file.originalname,
         mimeType: file.mimetype,
         size: file.size,
+        ...(storedLocal && file?.buffer ? { data: Uint8Array.from(file.buffer) } : {}),
       },
     });
 
@@ -191,12 +198,24 @@ export class UploadsService {
     if (!record || !record.key.startsWith('private/')) throw new NotFoundException('Document not found');
     const root = path.resolve(process.cwd(), 'uploads', 'private');
     const location = path.resolve(process.cwd(), 'uploads', record.key);
-    if (!location.startsWith(root + path.sep) || !fs.existsSync(location)) throw new NotFoundException('Document not found');
+    if (!location.startsWith(root + path.sep)) throw new NotFoundException('Document not found');
+
     res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Type', record.mimeType);
     res.setHeader('Content-Disposition', 'attachment');
-    res.sendFile(location);
+
+    if (fs.existsSync(location)) {
+      res.sendFile(location);
+      return;
+    }
+
+    if (record.data) {
+      res.send(Buffer.from(record.data));
+      return;
+    }
+
+    throw new NotFoundException('Document not found');
   }
 
   async deleteGalleryPhoto(companionId: string, photoId: string) {
@@ -245,5 +264,33 @@ export class UploadsService {
     const filePath = path.join(process.cwd(), 'uploads', key);
     fs.writeFileSync(filePath, file.buffer);
     return `/uploads/${key}`;
+  }
+
+  /**
+   * Streams public media (chat_media, profile_photo, gallery) from PostgreSQL fallback
+   * when an Azure ephemeral container restart removed the local disk copy.
+   */
+  async streamPublicMedia(reqSubPath: string, res: Response): Promise<boolean> {
+    const cleanSub = decodeURIComponent(reqSubPath || '').replace(/^\/+/, '').replace(/\.\./g, '');
+    if (!cleanSub || cleanSub.startsWith('private/')) return false;
+    const key = cleanSub.startsWith('public/') ? cleanSub : `public/${cleanSub}`;
+    const publicCategories = ['chat_media', 'profile_photo', 'gallery'];
+
+    const record = await this.prisma.uploadedFile
+      .findFirst({
+        where: {
+          key,
+          category: { in: publicCategories },
+        },
+        select: { data: true, mimeType: true },
+      })
+      .catch(() => null);
+
+    if (!record?.data) return false;
+    res.setHeader('Content-Type', record.mimeType || 'image/jpeg');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.send(Buffer.from(record.data));
+    return true;
   }
 }

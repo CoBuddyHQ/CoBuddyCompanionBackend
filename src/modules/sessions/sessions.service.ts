@@ -4,6 +4,11 @@ import { NotificationsGateway } from '../notifications/notifications.gateway';
 import { InternalBridgeService } from '../internal/internal-bridge.service';
 import { SessionGateway } from './session.gateway';
 import { Cron } from '@nestjs/schedule';
+import {
+  clearPendingCompanionCall,
+  getPendingCompanionCall,
+  resolveConfiguredIceServers,
+} from './call-ice.util';
 
 // ── Valid session status transition map ─────────────────────────────────────
 const VALID_TRANSITIONS: Record<string, string[]> = {
@@ -810,6 +815,14 @@ export class SessionsService {
     return { token: callToken, channel: `session-${session.id}` };
   }
 
+  getIceServers() {
+    return { iceServers: resolveConfiguredIceServers() };
+  }
+
+  getPendingIncomingCall(companionId: string) {
+    return { pendingCall: getPendingCompanionCall(companionId) };
+  }
+
   async relayCallSignal(
     companionId: string,
     sessionId: string,
@@ -817,6 +830,9 @@ export class SessionsService {
   ) {
     if (!payload?.callId || !payload?.event) {
       throw new BadRequestException('callId and event are required');
+    }
+    if (['call_accept', 'call_decline', 'call_end', 'call_busy'].includes(payload.event)) {
+      clearPendingCompanionCall(companionId, payload.callId);
     }
     const session = await this.findSessionOrThrow(companionId, sessionId);
     if (!['upcoming', 'pre_arrival', 'checked_in', 'active', 'extending'].includes(session.status)) {

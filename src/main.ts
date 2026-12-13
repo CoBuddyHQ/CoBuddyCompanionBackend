@@ -9,6 +9,7 @@ import { HttpExceptionFilter } from './common/filters/http-exception.filter';
 import { ResponseInterceptor } from './common/interceptors/response.interceptor';
 import { LoggingInterceptor } from './common/interceptors/logging.interceptor';
 import { PrismaService } from './prisma/prisma.service';
+import { UploadsService } from './modules/uploads/uploads.service';
 import { RedisIoAdapter } from './common/adapters/redis-io.adapter';
 import { isValidRedisUrl, parseCorsOrigin } from './config/redis';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -112,12 +113,27 @@ async function bootstrap() {
     credentials: true,
   });
 
-  // ── STATIC PUBLIC UPLOADS (LOCAL STORAGE) ───────────────────────────────────
+  // Trust reverse proxy headers (Azure App Service / FrontDoor)
+  const expressInstance = app.getHttpAdapter().getInstance();
+  if (typeof expressInstance?.set === 'function') {
+    expressInstance.set('trust proxy', 1);
+  }
+
+  // ── STATIC PUBLIC UPLOADS (LOCAL STORAGE + DB FALLBACK) ────────────────────
   const uploadsPublicDir = path.resolve(process.cwd(), 'uploads', 'public');
   if (!fs.existsSync(uploadsPublicDir)) {
     fs.mkdirSync(uploadsPublicDir, { recursive: true });
   }
-  app.use('/uploads/public', express.static(uploadsPublicDir));
+  const companionUploadsService = app.get(UploadsService);
+  app.use('/uploads/public', express.static(uploadsPublicDir), async (req: any, res: any, next: any) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+    try {
+      const served = await companionUploadsService.streamPublicMedia(req.path || '', res);
+      if (!served) return next();
+    } catch {
+      next();
+    }
+  });
 
   // ── GLOBAL PREFIX ─────────────────────────────────────────────────────────
   app.setGlobalPrefix('api/v1', {
