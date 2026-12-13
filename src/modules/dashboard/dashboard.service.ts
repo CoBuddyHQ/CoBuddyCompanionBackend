@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { resolvePublicBookingRef } from '../../common/utils/booking-ref.util';
 
 // Simple in-memory TTL cache (companionId → { data, expiresAt })
 const dashboardCache = new Map<string, { data: any; expiresAt: number }>();
@@ -164,6 +165,7 @@ export class DashboardService {
   private toSessionPreview(s: any) {
     return {
       sessionId: s.id,
+      bookingRef: resolvePublicBookingRef(s.bookingRef ?? s.request?.bookingRef),
       status: s.status.toLowerCase(),
       category: s.category.toLowerCase(),
       customerInitials: s.customerInitials,
@@ -175,6 +177,7 @@ export class DashboardService {
   private toRequestPreview(r: any) {
     return {
       requestId: r.id,
+      bookingRef: resolvePublicBookingRef(r.bookingRef),
       category: r.category.toLowerCase(),
       customerInitials: r.customerInitials,
       proposedStart: r.proposedStart.toISOString(),

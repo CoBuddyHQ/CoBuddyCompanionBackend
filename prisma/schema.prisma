@@ -436,6 +436,7 @@ model CompanionKYC {
 
 model BookingRequest {
   id                       String        @id @default(cuid())
+  bookingRef               String?       @unique
   companionId              String
   customerId               String
   status                   RequestStatus @default(pending)
@@ -487,6 +488,7 @@ model BookingRequest {
 
 model Session {
   id                       String        @id @default(cuid())
+  bookingRef               String?       @unique
   companionId              String
   customerId               String
   requestId                String?       @unique

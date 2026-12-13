@@ -157,7 +157,24 @@ export class InternalService {
         };
       }
     }
+    const customerLat = query.lat !== undefined ? Number(query.lat) : undefined;
+    const customerLng = query.lng !== undefined ? Number(query.lng) : undefined;
+    const hasCustomerCoords =
+      customerLat !== undefined &&
+      customerLng !== undefined &&
+      Number.isFinite(customerLat) &&
+      Number.isFinite(customerLng) &&
+      customerLat >= -90 &&
+      customerLat <= 90 &&
+      customerLng >= -180 &&
+      customerLng <= 180;
+    const maxDistanceFilter =
+      query.maxDistance !== undefined && Number.isFinite(Number(query.maxDistance)) && Number(query.maxDistance) > 0
+        ? Number(query.maxDistance)
+        : undefined;
+
     const bundle = await this.masterData?.getBundle?.().catch(() => null);
+    const shouldFilterDistanceInMemory = hasCustomerCoords && maxDistanceFilter !== undefined;
     const [companions, total] = await Promise.all([
       this.prisma.companion.findMany({
         where: whereClause,
@@ -173,8 +190,7 @@ export class InternalService {
           settings: { select: { showAge: true, showInSearch: true } },
           kyc: { select: { policeVerificationUrl: true } },
         },
-        skip,
-        take: limit,
+        ...(shouldFilterDistanceInMemory ? {} : { skip, take: limit }),
         orderBy: { rating: 'desc' },
       }),
       this.prisma.companion.count({ where: whereClause }),
@@ -183,7 +199,35 @@ export class InternalService {
     const searchable = companions.filter((c: any) => c?.settings?.showInSearch !== false);
     this.logger.log(`Matched ${searchable.length} published companions from ${total} eligible records.`);
 
-    const sanitized = searchable.map((c) => this.sanitizeCompanionPublic(c, bundle));
+    let sanitized = searchable.map((c) =>
+      this.sanitizeCompanionPublic(
+        c,
+        bundle,
+        hasCustomerCoords ? { lat: customerLat!, lng: customerLng! } : undefined,
+      ),
+    );
+
+    if (shouldFilterDistanceInMemory && maxDistanceFilter !== undefined) {
+      sanitized = sanitized
+        .filter((item: any) => {
+          if (typeof item.distanceKm !== 'number' || !Number.isFinite(item.distanceKm)) return false;
+          const radiusLimit =
+            typeof item.travelRadius === 'number' && item.travelRadius > 0
+              ? Math.max(1, item.travelRadius)
+              : maxDistanceFilter;
+          return item.distanceKm <= maxDistanceFilter && item.distanceKm <= radiusLimit;
+        })
+        .sort((a: any, b: any) => (a.distanceKm ?? 9999) - (b.distanceKm ?? 9999));
+      const matchedTotal = sanitized.length;
+      const sliced = sanitized.slice(skip, skip + limit);
+      return {
+        companions: sliced,
+        total: matchedTotal,
+        page,
+        limit,
+        totalPages: Math.max(1, Math.ceil(matchedTotal / limit)),
+      };
+    }
 
     return {
       companions: sanitized,
@@ -616,7 +660,22 @@ export class InternalService {
   }
 
   // ── SANITIZE PUBLIC COMPANION PROFILE ─────────────────────────────────────
-  private sanitizeCompanionPublic(c: any, masterBundle?: any) {
+  private calculateHaversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
+    const toRad = (deg: number) => (deg * Math.PI) / 180;
+    const dLat = toRad(lat2 - lat1);
+    const dLng = toRad(lng2 - lng1);
+    const a =
+      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+      Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    return Number((6371 * c).toFixed(1));
+  }
+
+  private sanitizeCompanionPublic(
+    c: any,
+    masterBundle?: any,
+    customerCoords?: { lat: number; lng: number },
+  ) {
     const hourlyRate = c.hourlyRate === null || c.hourlyRate === undefined ? null : Number(c.hourlyRate);
     const validHourlyRate = hourlyRate !== null && Number.isFinite(hourlyRate) && hourlyRate > 0 ? hourlyRate : null;
 
@@ -652,15 +711,25 @@ export class InternalService {
       average: reviewAvg,
       count: reviewCount,
       categories: null,
-      items: rawReviews.map((r: any) => ({
-        id: r.id,
-        author: r.customerInitials || 'Customer',
-        date: r.sessionDate ? new Date(r.sessionDate).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : 'Recent',
-        activity: r.sessionCategory || 'Session',
-        text: r.comment || '',
-        rating: r.rating,
-        highlights: r.highlights || [],
-      })),
+      items: rawReviews.map((r: any) => {
+        const rawAuthor = String(r.customerInitials || '').trim();
+        const safeAuthor =
+          !rawAuthor ||
+          rawAuthor.toLowerCase() === 'customer' ||
+          /^\+?\d[\d\s-]{6,}$/.test(rawAuthor) ||
+          /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(rawAuthor)
+            ? 'Verified customer'
+            : rawAuthor;
+        return {
+          id: r.id,
+          author: safeAuthor,
+          date: r.sessionDate ? new Date(r.sessionDate).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : 'Recent',
+          activity: r.sessionCategory || 'Meetup',
+          text: r.comment || '',
+          rating: r.rating,
+          highlights: r.highlights || [],
+        };
+      }),
     };
 
     const verifications: Array<{ label: string; icon: string; color: string }> = [];
@@ -737,6 +806,30 @@ export class InternalService {
       verifications,
       memberSince,
       travelPreference,
+      travelRadius: c.travelRadius ?? 10,
+      serviceCenter:
+        c.workPreferences &&
+        typeof c.workPreferences === 'object' &&
+        !Array.isArray(c.workPreferences) &&
+        typeof (c.workPreferences as any).serviceCenter?.latitude === 'number' &&
+        typeof (c.workPreferences as any).serviceCenter?.longitude === 'number'
+          ? (c.workPreferences as any).serviceCenter
+          : null,
+      ...(customerCoords &&
+      c.workPreferences &&
+      typeof c.workPreferences === 'object' &&
+      typeof (c.workPreferences as any).serviceCenter?.latitude === 'number' &&
+      typeof (c.workPreferences as any).serviceCenter?.longitude === 'number'
+        ? (() => {
+            const distKm = this.calculateHaversineKm(
+              customerCoords.lat,
+              customerCoords.lng,
+              Number((c.workPreferences as any).serviceCenter.latitude),
+              Number((c.workPreferences as any).serviceCenter.longitude),
+            );
+            return { distanceKm: distKm, distance: `${distKm} km` };
+          })()
+        : {}),
       schedule: scheduleSummary,
       rules,
       cancellationPolicy,
@@ -1235,5 +1328,28 @@ export class InternalService {
       this.sessionGateway.emitToSession(session.id, 'call_signal', enrichedSignal);
     }
     return { delivered: true, companionId, sessionId: session?.id, event: enrichedSignal.event };
+  }
+
+  async getCompanionIdentity(id: string) {
+    const companion = await this.prisma.companion.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        displayName: true,
+        accountStatus: true,
+        deletedAt: true,
+      },
+    });
+    if (!companion) {
+      return { id, name: null, accountType: 'COMPANION', found: false, deleted: false };
+    }
+    const deleted = Boolean(companion.deletedAt || companion.accountStatus === 'deleted');
+    return {
+      id: companion.id,
+      name: companion.displayName || null,
+      accountType: 'COMPANION',
+      found: true,
+      deleted,
+    };
   }
 }

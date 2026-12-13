@@ -38,6 +38,14 @@ export class InternalController {
     return this.internalService.getCompanionById(id);
   }
 
+  @Get('companions/:id/identity')
+  @ApiOperation({ summary: 'Internal resolve of companion identity for Admin sessions/audit' })
+  @ApiHeader({ name: 'X-Internal-Service-Key', required: true })
+  @ApiResponse({ status: 200, description: 'Safe minimal identity record' })
+  async getCompanionIdentity(@Param('id') id: string) {
+    return this.internalService.getCompanionIdentity(id);
+  }
+
   @Get('companions/:id/availability')
   @ApiOperation({ summary: 'Internal fetch of companion bookable slots and schedule restrictions' })
   @ApiHeader({ name: 'X-Internal-Service-Key', required: true })

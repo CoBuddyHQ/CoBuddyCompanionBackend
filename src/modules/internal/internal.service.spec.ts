@@ -214,4 +214,59 @@ describe('InternalService companion reactivation boundary', () => {
       data: { accountStatus: 'active', deletedAt: null },
     });
   });
+
+  it('filters companions by customer distance against stored serviceCenter and travelRadius', async () => {
+    const prisma = {
+      companion: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'near-comp',
+            displayName: 'Near Buddy',
+            hourlyRate: 700,
+            travelRadius: 15,
+            workPreferences: {
+              serviceCenter: { latitude: 23.26, longitude: 77.42, label: 'Bhopal Center' },
+            },
+            settings: { showInSearch: true },
+            categories: [],
+            languages: [],
+            serviceAreas: [],
+            galleryPhotos: [],
+            weeklySchedules: [],
+          },
+          {
+            id: 'far-comp',
+            displayName: 'Far Buddy',
+            hourlyRate: 800,
+            travelRadius: 20,
+            workPreferences: {
+              serviceCenter: { latitude: 19.076, longitude: 72.8777, label: 'Mumbai' },
+            },
+            settings: { showInSearch: true },
+            categories: [],
+            languages: [],
+            serviceAreas: [],
+            galleryPhotos: [],
+            weeklySchedules: [],
+          },
+        ]),
+        count: jest.fn().mockResolvedValue(2),
+      },
+    };
+    const service = new InternalService(prisma as any, {} as any);
+    const result = await service.getCompanions({
+      lat: 23.2599,
+      lng: 77.4126,
+      maxDistance: 10,
+    });
+
+    expect(result.companions).toHaveLength(1);
+    expect(result.companions[0].id).toBe('near-comp');
+    expect(result.companions[0].distanceKm).toBeLessThan(2);
+    expect(result.companions[0].serviceCenter).toEqual({
+      latitude: 23.26,
+      longitude: 77.42,
+      label: 'Bhopal Center',
+    });
+  });
 });

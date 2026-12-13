@@ -3,6 +3,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { NotificationsGateway } from '../notifications/notifications.gateway';
 import { CreateInternalBookingRequestDto, ModifyInternalBookingRequestDto } from './dto/internal-booking-request.dto';
 import { InternalBridgeService } from '../internal/internal-bridge.service';
+import { resolvePublicBookingRef } from '../../common/utils/booking-ref.util';
 import { randomInt } from 'crypto';
 
 @Injectable()
@@ -19,6 +20,7 @@ export class RequestsService {
   private toRequestResponse(r: any) {
     return {
       requestId: r.id,
+      bookingRef: resolvePublicBookingRef(r.bookingRef),
       status: r.status.toLowerCase(),
       category: r.category.toLowerCase(),
       customer: {
@@ -242,6 +244,7 @@ export class RequestsService {
       const req = await tx.bookingRequest.create({
         data: {
           id: dto.bookingId,
+          ...(resolvePublicBookingRef(dto.bookingRef) ? { bookingRef: resolvePublicBookingRef(dto.bookingRef)! } : {}),
           companionId: dto.companionId,
           customerId: dto.customerId,
           category,
@@ -575,6 +578,9 @@ export class RequestsService {
           companionId,
           customerId: req.customerId,
           requestId,
+          ...(resolvePublicBookingRef(updatedReq.bookingRef)
+            ? { bookingRef: resolvePublicBookingRef(updatedReq.bookingRef)! }
+            : {}),
           status: 'upcoming',
           category: req.category,
           customerInitials: req.customerInitials,
@@ -724,10 +730,13 @@ export class RequestsService {
       }
     }
 
+    const publicBookingRef = resolvePublicBookingRef(session?.bookingRef ?? updated?.bookingRef);
+
     return {
       request: this.toRequestResponse(updated),
-      session: { id: session.id, sessionId: session.id, sessionPassCode },
+      session: { id: session.id, sessionId: session.id, bookingRef: publicBookingRef, sessionPassCode },
       sessionId: session.id,
+      bookingRef: publicBookingRef,
       sessionPassCode,
       message: 'Booking accepted! Session created successfully.',
     };
