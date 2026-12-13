@@ -446,7 +446,7 @@ export class RequestsService {
     await this.prisma.session.updateMany({
       where: {
         requestId: bookingId,
-        status: { in: ['upcoming', 'pre_arrival', 'checked_in'] },
+        status: { in: ['upcoming', 'pre_arrival', 'checked_in', 'active', 'extending'] },
       },
       data: {
         status: 'cancelled',
@@ -454,6 +454,11 @@ export class RequestsService {
         cancelledBy: 'customer',
       },
     });
+
+    const syncedSession = await this.prisma.session?.findFirst?.({
+      where: { OR: [{ requestId: bookingId }, { id: bookingId }] },
+      select: { id: true },
+    }).catch(() => null);
 
     const notif = await this.prisma.notification.create({
       data: {
@@ -474,6 +479,12 @@ export class RequestsService {
       sessionId: bookingId,
       status: 'cancelled',
     });
+    if (syncedSession?.id && syncedSession.id !== bookingId) {
+      this.notificationsGateway?.emitSessionUpdated?.(existing.companionId, {
+        sessionId: syncedSession.id,
+        status: 'cancelled',
+      });
+    }
     if (notif) {
       this.notificationsGateway?.emitNotification?.(existing.companionId, notif);
     }

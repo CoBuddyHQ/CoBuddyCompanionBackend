@@ -28,6 +28,7 @@ export class SessionsService {
   private readonly logger = new Logger(SessionsService.name);
   private reconciliationRunning = false;
   private reviewSyncRunning = false;
+  private readonly lastReconciledStatuses = new Map<string, string>();
 
   constructor(
     private prisma: PrismaService,
@@ -37,7 +38,7 @@ export class SessionsService {
     private sessionGateway?: SessionGateway,
   ) {}
 
-  @Cron('*/15 * * * * *')
+  @Cron('0 * * * * *')
   async reconcileRecentBookingStatuses(): Promise<void> {
     if (this.reconciliationRunning || !this.internalBridgeService) return;
     this.reconciliationRunning = true;
@@ -62,6 +63,10 @@ export class SessionsService {
           case 'cancelled': status = session.status; break;
           default: continue;
         }
+        const cacheKey = `${session.requestId}:${session.sessionPassCode || ''}`;
+        if (this.lastReconciledStatuses.get(cacheKey) === status) {
+          continue;
+        }
         const synced = await this.internalBridgeService.syncBookingStatus({
           customerBookingId: session.requestId!,
           sessionId: session.id,
@@ -71,6 +76,7 @@ export class SessionsService {
             : {}),
         });
         if (!synced) break;
+        this.lastReconciledStatuses.set(cacheKey, status);
       }
     } catch {
       this.logger.warn('Recent booking status reconciliation failed; it will retry on the next interval.');

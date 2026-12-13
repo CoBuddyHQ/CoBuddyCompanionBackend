@@ -120,6 +120,7 @@ export class MasterDataService {
   private readonly logger = new Logger(MasterDataService.name);
   private cache: any = null;
   private expiresAt = 0;
+  private inFlightFetch: Promise<any> | null = null;
 
   static extractLabel(val: unknown): string {
     if (typeof val === 'string') return val.trim();
@@ -181,50 +182,61 @@ export class MasterDataService {
     if (!refresh && this.cache && this.expiresAt > now) {
       return this.cache;
     }
+    if (this.inFlightFetch) {
+      return this.inFlightFetch;
+    }
 
     const adminUrl = (process.env.ADMIN_API_URL || 'http://admin-backend:4000').replace(/\/+$/, '');
     const internalSecret = process.env.INTERNAL_SERVICE_SECRET || '';
 
-    try {
-      const res = await fetch(`${adminUrl}/api/internal/master-data/bundle`, {
-        method: 'GET',
-        headers: {
-          'X-Internal-Service-Key': internalSecret,
-        },
-        signal: AbortSignal.timeout(12000),
-      });
+    this.inFlightFetch = (async () => {
+      try {
+        const res = await fetch(`${adminUrl}/api/internal/master-data/bundle`, {
+          method: 'GET',
+          headers: {
+            'X-Internal-Service-Key': internalSecret,
+          },
+          signal: AbortSignal.timeout(12000),
+        });
 
-      if (res.ok) {
-        const body: any = await res.json();
-        const raw = body?.data || body;
-        const data = {
-          ...raw,
-          interests: Array.isArray(raw?.interests) && raw.interests.length > 0 ? raw.interests : DEFAULT_INTERESTS,
-          languages: Array.isArray(raw?.languages) && raw.languages.length > 0 ? raw.languages : DEFAULT_LANGUAGES,
-          kycDocumentTypes:
-            Array.isArray(raw?.kycDocumentTypes) && raw.kycDocumentTypes.length > 0
-              ? raw.kycDocumentTypes
-              : DEFAULT_KYC_DOC_TYPES,
-        };
-        this.cache = data;
-        this.expiresAt = now + 5 * 60 * 1000;
-        return data;
+        if (res.ok) {
+          const body: any = await res.json();
+          const raw = body?.data || body;
+          const data = {
+            ...raw,
+            interests: Array.isArray(raw?.interests) && raw.interests.length > 0 ? raw.interests : DEFAULT_INTERESTS,
+            languages: Array.isArray(raw?.languages) && raw.languages.length > 0 ? raw.languages : DEFAULT_LANGUAGES,
+            kycDocumentTypes:
+              Array.isArray(raw?.kycDocumentTypes) && raw.kycDocumentTypes.length > 0
+                ? raw.kycDocumentTypes
+                : DEFAULT_KYC_DOC_TYPES,
+          };
+          this.cache = data;
+          this.expiresAt = Date.now() + 5 * 60 * 1000;
+          return data;
+        }
+      } catch (err: any) {
+        this.logger.warn(`Failed to fetch master data bundle from Admin: ${err?.message}`);
       }
-    } catch (err: any) {
-      this.logger.warn(`Failed to fetch master data bundle from Admin: ${err?.message}`);
-    }
 
-    if (this.cache) {
-      return this.cache;
-    }
+      if (this.cache) {
+        return this.cache;
+      }
 
-    return {
-      cities: [],
-      areas: [],
-      interests: DEFAULT_INTERESTS,
-      languages: DEFAULT_LANGUAGES,
-      kycDocumentTypes: DEFAULT_KYC_DOC_TYPES,
-    };
+      return {
+        cities: [],
+        areas: [],
+        interests: DEFAULT_INTERESTS,
+        languages: DEFAULT_LANGUAGES,
+        kycDocumentTypes: DEFAULT_KYC_DOC_TYPES,
+      };
+    })();
+
+    try {
+      return await this.inFlightFetch;
+    } finally {
+      this.inFlightFetch = null;
+    }
   }
 
   async getCompanionConfig(refresh?: boolean) {

@@ -47,13 +47,16 @@ export class AuthService {
       );
     }
 
-    // Invalidate old OTPs
-    await this.prisma.oTPSession.deleteMany({ where: { phone: dto.phone } });
+    // Invalidate old OTPs and create fresh hash concurrently after computing hash
+    const [otpHash] = await Promise.all([
+      bcrypt.hash(otp, 8),
+      this.prisma.oTPSession.deleteMany({ where: { phone: dto.phone } }),
+    ]);
 
     await this.prisma.oTPSession.create({
       data: {
         phone: dto.phone,
-        otp: await bcrypt.hash(otp, 10),
+        otp: otpHash,
         expiresAt: new Date(Date.now() + expiresIn * 60 * 1000),
       },
     });
@@ -94,13 +97,16 @@ export class AuthService {
       throw new UnauthorizedException('Invalid OTP');
     }
 
-    await this.prisma.oTPSession.update({
-      where: { id: session.id },
-      data: { verified: true },
-    });
+    const [, companionResult] = await Promise.all([
+      this.prisma.oTPSession.update({
+        where: { id: session.id },
+        data: { verified: true },
+      }),
+      this.prisma.companion.findUnique({ where: { phone: dto.phone } }),
+    ]);
 
     // Get or create companion
-    let companion = await this.prisma.companion.findUnique({ where: { phone: dto.phone } });
+    let companion = companionResult;
     const isNewCompanion = !companion;
 
     if (companion) {
@@ -120,7 +126,12 @@ export class AuthService {
       this.logger.log(`New companion registered: ${companion.id}`);
     }
 
-    const tokens = await this.generateTokens(companion, dto.deviceId, dto.deviceName);
+    const [tokens, pinRecord] = await Promise.all([
+      this.generateTokens(companion, dto.deviceId, dto.deviceName),
+      isNewCompanion
+        ? Promise.resolve(null)
+        : this.prisma.companionPIN.findUnique({ where: { companionId: companion.id }, select: { id: true } }),
+    ]);
 
     return {
       ...tokens,
@@ -132,7 +143,7 @@ export class AuthService {
       termsAcceptedAt: companion.termsAcceptedAt?.toISOString() || null,
       verificationStatus: companion.verificationStatus,
       accountStatus: companion.accountStatus,
-      hasPIN: !!(await this.prisma.companionPIN.findUnique({ where: { companionId: companion.id } })),
+      hasPIN: Boolean(pinRecord),
     };
   }
 
