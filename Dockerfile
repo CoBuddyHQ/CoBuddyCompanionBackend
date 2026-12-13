@@ -34,6 +34,8 @@ RUN apk add --no-cache openssl libc6-compat dos2unix
 
 WORKDIR /app
 
+ENV PORT=80
+
 # Production-only dependencies
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
@@ -48,6 +50,6 @@ COPY prisma.config.ts ./
 COPY docker-entrypoint.sh ./
 RUN dos2unix docker-entrypoint.sh && chmod +x docker-entrypoint.sh
 
-EXPOSE 4001
+EXPOSE 80
 
 CMD ["sh", "docker-entrypoint.sh"]
