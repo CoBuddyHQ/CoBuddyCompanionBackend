@@ -3,6 +3,7 @@ import {
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth, ApiQuery } from '@nestjs/swagger';
 import { SessionsService } from './sessions.service';
+import { UpdateSessionLocationDto } from './dto/location.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CurrentCompanion } from '../../common/decorators/current-companion.decorator';
 import { JwtPayload } from '../auth/strategies/jwt.strategy';
@@ -371,10 +372,9 @@ export class SessionsController {
   updateLocation(
     @CurrentCompanion() c: JwtPayload,
     @Param('sessionId') sessionId: string,
-    @Body('lat') lat: number,
-    @Body('lng') lng: number,
+    @Body() body: UpdateSessionLocationDto,
   ) {
-    return this.sessionsService.updateLocation(c.sub, sessionId, lat, lng);
+    return this.sessionsService.updateLocation(c.sub, sessionId, body);
   }
 
   @Post(':sessionId/location/stop')

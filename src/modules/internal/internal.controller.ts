@@ -38,6 +38,24 @@ export class InternalController {
     return this.internalService.getCompanionById(id);
   }
 
+  @Get('companions/:id/availability')
+  @ApiOperation({ summary: 'Internal fetch of companion bookable slots and schedule restrictions' })
+  @ApiHeader({ name: 'X-Internal-Service-Key', required: true })
+  @ApiResponse({ status: 200, description: 'Bookable day windows and slots for the companion' })
+  @ApiResponse({ status: 404, description: 'Companion not found' })
+  async getCompanionAvailability(
+    @Param('id') id: string,
+    @Query('startDate') startDate?: string,
+    @Query('days') days?: string,
+    @Query('durationHours') durationHours?: string,
+  ) {
+    return this.internalService.getCompanionAvailability(id, {
+      startDate,
+      days: days ? Number(days) : undefined,
+      durationHours: durationHours ? Number(durationHours) : undefined,
+    });
+  }
+
   @Post('companions/:id/reviews')
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({ summary: 'Internal creation and sync of customer review for a companion' })

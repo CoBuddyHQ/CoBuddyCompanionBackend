@@ -5,6 +5,21 @@ import { NotificationsGateway } from '../notifications/notifications.gateway';
 import { SessionGateway } from '../sessions/session.gateway';
 import { MasterDataService } from '../master-data/master-data.service';
 import { recordPendingCompanionCallSignal } from '../sessions/call-ice.util';
+import {
+  addDaysYmd,
+  buildCompanionServicesAndPricing,
+  buildIstInstant,
+  buildPublicBookingRules,
+  buildPublicTravelPreference,
+  buildScheduleSummary,
+  extractLocalizedText,
+  formatMinutesToTimeLabel,
+  getDayShortInTimeZone,
+  normalizeDateToYmd,
+  orderWeeklySchedules,
+  parseTimeLabelToMinutes,
+  parseTimeRangeToMinutes,
+} from './companion-catalog.util';
 
 @Injectable()
 export class InternalService {
@@ -142,6 +157,7 @@ export class InternalService {
         };
       }
     }
+    const bundle = await this.masterData?.getBundle?.().catch(() => null);
     const [companions, total] = await Promise.all([
       this.prisma.companion.findMany({
         where: whereClause,
@@ -152,6 +168,10 @@ export class InternalService {
           galleryPhotos: { orderBy: { sortOrder: 'asc' } },
           weeklySchedules: true,
           customSlots: true,
+          dateOverrides: true,
+          vacationMode: true,
+          settings: { select: { showAge: true, showInSearch: true } },
+          kyc: { select: { policeVerificationUrl: true } },
         },
         skip,
         take: limit,
@@ -160,13 +180,14 @@ export class InternalService {
       this.prisma.companion.count({ where: whereClause }),
     ]);
 
-    this.logger.log(`Matched ${companions.length} published companions from ${total} eligible records.`);
+    const searchable = companions.filter((c: any) => c?.settings?.showInSearch !== false);
+    this.logger.log(`Matched ${searchable.length} published companions from ${total} eligible records.`);
 
-    const sanitized = companions.map((c) => this.sanitizeCompanionPublic(c));
+    const sanitized = searchable.map((c) => this.sanitizeCompanionPublic(c, bundle));
 
     return {
       companions: sanitized,
-      total,
+      total: searchable.length < companions.length ? searchable.length : total,
       page,
       limit,
       totalPages: Math.ceil(total / limit),
@@ -175,6 +196,7 @@ export class InternalService {
 
   // ── GET /api/v1/internal/companions/:id ─────────────────────────────────────
   async getCompanionById(id: string) {
+    const bundle = await this.masterData?.getBundle?.().catch(() => null);
     const companion = await this.prisma.companion.findFirst({
       where: {
         id,
@@ -189,6 +211,10 @@ export class InternalService {
         galleryPhotos: { orderBy: { sortOrder: 'asc' } },
         weeklySchedules: true,
         customSlots: true,
+        dateOverrides: true,
+        vacationMode: true,
+        settings: { select: { showAge: true, showInSearch: true } },
+        kyc: { select: { policeVerificationUrl: true } },
         reviews: {
           where: { isPublic: true },
           orderBy: { createdAt: 'desc' },
@@ -200,7 +226,288 @@ export class InternalService {
       throw new NotFoundException(`Companion with ID ${id} not found or not currently published`);
     }
 
-    return this.sanitizeCompanionPublic(companion);
+    return this.sanitizeCompanionPublic(companion, bundle);
+  }
+
+  // ── GET /api/v1/internal/companions/:id/availability ────────────────────────
+  async getCompanionAvailability(
+    id: string,
+    query?: { startDate?: string; days?: number; durationHours?: number },
+  ) {
+    const companion = await this.prisma.companion.findFirst({
+      where: {
+        id,
+        accountStatus: 'active',
+        verificationStatus: 'approved',
+        profileStatus: { in: ['approved', 'published'] },
+      },
+      include: {
+        weeklySchedules: true,
+        customSlots: true,
+        dateOverrides: true,
+        vacationMode: true,
+        categories: true,
+      },
+    });
+
+    if (!companion) {
+      throw new NotFoundException(`Companion with ID ${id} not found or unavailable`);
+    }
+
+    const bundle = await this.masterData?.getBundle?.().catch(() => null);
+    const timeZone = 'Asia/Kolkata';
+    const daysCount = Math.min(Math.max(Number(query?.days) || 7, 1), 14);
+    const durationMinutes = Math.min(
+      Math.max(Math.round((Number(query?.durationHours) || 1) * 60), 60),
+      8 * 60,
+    );
+
+    const todayYmd = normalizeDateToYmd(new Date(), timeZone) || new Date().toISOString().slice(0, 10);
+    const startYmd = normalizeDateToYmd(query?.startDate, timeZone) || todayYmd;
+    const endYmd = addDaysYmd(startYmd, daysCount);
+    const windowStart = buildIstInstant(startYmd, 0, timeZone);
+    const windowEnd = buildIstInstant(endYmd, 23 * 60 + 59, timeZone);
+
+    const [activeSessions, pendingOrAcceptedRequests] = await Promise.all([
+      this.prisma.session.findMany({
+        where: {
+          companionId: id,
+          status: { in: ['upcoming', 'pre_arrival', 'checked_in', 'active', 'extending'] },
+          scheduledStart: { lt: windowEnd },
+          scheduledEnd: { gt: windowStart },
+        },
+        select: { id: true, scheduledStart: true, scheduledEnd: true },
+      }),
+      this.prisma.bookingRequest.findMany({
+        where: {
+          companionId: id,
+          status: { in: ['pending', 'accepted', 'counter_proposed'] },
+          proposedStart: { lt: windowEnd },
+          proposedEnd: { gt: windowStart },
+        },
+        select: { id: true, status: true, expiresAt: true, proposedStart: true, proposedEnd: true },
+      }),
+    ]);
+
+    const nowMs = Date.now();
+    const busyWindows: Array<{ startMs: number; endMs: number }> = [
+      ...activeSessions.map((s) => ({
+        startMs: new Date(s.scheduledStart).getTime(),
+        endMs: new Date(s.scheduledEnd).getTime(),
+      })),
+      ...pendingOrAcceptedRequests
+        .filter((r) => r.status !== 'pending' || new Date(r.expiresAt).getTime() > nowMs)
+        .map((r) => ({
+          startMs: new Date(r.proposedStart).getTime(),
+          endMs: new Date(r.proposedEnd).getTime(),
+        })),
+    ];
+
+    const sysHours = bundle?.systemConfig?.serviceHours;
+    const defaultStartMin = parseTimeLabelToMinutes(sysHours?.openTime) ?? 9 * 60;
+    const defaultEndMin = parseTimeLabelToMinutes(sysHours?.closeTime) ?? 21 * 60;
+
+    const weeklySchedules = orderWeeklySchedules(companion.weeklySchedules || []);
+    const hasWeeklySchedule = weeklySchedules.length > 0;
+    const customSlots = companion.customSlots || [];
+    const dateOverrides = companion.dateOverrides || [];
+    const vacation = companion.vacationMode;
+    const vacAwayYmd = vacation?.enabled ? normalizeDateToYmd(vacation.awayFrom, timeZone) : null;
+    const vacReturnYmd = vacation?.enabled ? normalizeDateToYmd(vacation.returnOn, timeZone) : null;
+
+    const hourlyRate = companion.hourlyRate === null || companion.hourlyRate === undefined ? null : Number(companion.hourlyRate);
+    const hasBookableRate = hourlyRate !== null && Number.isFinite(hourlyRate) && hourlyRate > 0;
+
+    const daysResult: Array<{
+      date: string;
+      dayName: string;
+      status: 'available' | 'vacation' | 'blocked_date' | 'day_off' | 'offline' | 'unscheduled_default' | 'no_slots';
+      reason?: string;
+      slots: Array<{ time: string; isoStart: string; available: boolean; reason?: string }>;
+    }> = [];
+
+    for (let i = 0; i < daysCount; i += 1) {
+      const ymd = addDaysYmd(startYmd, i);
+      const dayName = getDayShortInTimeZone(ymd, timeZone);
+
+      if (!hasBookableRate) {
+        daysResult.push({
+          date: ymd,
+          dayName,
+          status: 'offline',
+          reason: 'Companion pricing is not published yet.',
+          slots: [],
+        });
+        continue;
+      }
+
+      if (vacation?.enabled) {
+        const startsBeforeOrOn = !vacAwayYmd || ymd >= vacAwayYmd;
+        const endsOnOrAfter = !vacReturnYmd || ymd <= vacReturnYmd;
+        if (startsBeforeOrOn && endsOnOrAfter) {
+          daysResult.push({
+            date: ymd,
+            dayName,
+            status: 'vacation',
+            reason: vacation.returnOn
+              ? `Companion is on vacation until ${vacation.returnOn}.`
+              : 'Companion is currently on vacation.',
+            slots: [],
+          });
+          continue;
+        }
+      }
+
+      const fullDayOverride = dateOverrides.find((ov: any) => {
+        if (!ov.fullDay) return false;
+        const s = normalizeDateToYmd(ov.startDate, timeZone);
+        const e = normalizeDateToYmd(ov.endDate, timeZone) || s;
+        return Boolean(s && ymd >= s && e && ymd <= e);
+      });
+      if (fullDayOverride) {
+        daysResult.push({
+          date: ymd,
+          dayName,
+          status: 'blocked_date',
+          reason: 'Companion marked this date unavailable.',
+          slots: [],
+        });
+        continue;
+      }
+
+      const partialOverrides = dateOverrides
+        .filter((ov: any) => {
+          if (ov.fullDay) return false;
+          const s = normalizeDateToYmd(ov.startDate, timeZone);
+          const e = normalizeDateToYmd(ov.endDate, timeZone) || s;
+          return Boolean(s && ymd >= s && e && ymd <= e);
+        })
+        .map((ov: any) => ({
+          startMin: parseTimeLabelToMinutes(ov.startTime),
+          endMin: parseTimeLabelToMinutes(ov.endTime),
+        }))
+        .filter((w) => w.startMin !== null && w.endMin !== null) as Array<{ startMin: number; endMin: number }>;
+
+      const dayCustomWindows = customSlots
+        .filter((cs: any) => {
+          const csYmd = normalizeDateToYmd(cs.date, timeZone);
+          return csYmd === ymd || (cs.repeat && csYmd && getDayShortInTimeZone(csYmd, timeZone) === dayName);
+        })
+        .map((cs: any) => ({
+          startMin: parseTimeLabelToMinutes(cs.startTime),
+          endMin: parseTimeLabelToMinutes(cs.endTime),
+        }))
+        .filter((w) => w.startMin !== null && w.endMin !== null && w.endMin! > w.startMin!) as Array<{
+          startMin: number;
+          endMin: number;
+        }>;
+
+      const windows: Array<{ startMin: number; endMin: number }> = [...dayCustomWindows];
+      let status: 'available' | 'day_off' | 'offline' | 'unscheduled_default' | 'no_slots' = 'available';
+      let reason: string | undefined;
+
+      if (hasWeeklySchedule) {
+        const weeklyMatch = weeklySchedules.find((ws) => ws.day.toLowerCase() === dayName.toLowerCase());
+        if (!weeklyMatch || !weeklyMatch.active) {
+          if (windows.length === 0) {
+            daysResult.push({
+              date: ymd,
+              dayName,
+              status: 'day_off',
+              reason: `Not scheduled on ${dayName}.`,
+              slots: [],
+            });
+            continue;
+          }
+        } else {
+          const parsedRange = parseTimeRangeToMinutes(weeklyMatch.times);
+          if (parsedRange) {
+            windows.push(parsedRange);
+          }
+        }
+      } else if (windows.length === 0) {
+        if (!companion.isAvailable) {
+          daysResult.push({
+            date: ymd,
+            dayName,
+            status: 'offline',
+            reason: 'Companion is currently offline.',
+            slots: [],
+          });
+          continue;
+        }
+        status = 'unscheduled_default';
+        reason = 'Recurring schedule not published; requests remain subject to companion acceptance.';
+        windows.push({ startMin: defaultStartMin, endMin: defaultEndMin });
+      }
+
+      if (windows.length === 0) {
+        daysResult.push({
+          date: ymd,
+          dayName,
+          status: 'no_slots',
+          reason: `No valid time window published for ${dayName}.`,
+          slots: [],
+        });
+        continue;
+      }
+
+      const candidateMinutes = new Set<number>();
+      for (const win of windows) {
+        const firstHour = Math.ceil(win.startMin / 60) * 60;
+        for (let m = firstHour; m + durationMinutes <= win.endMin; m += 60) {
+          candidateMinutes.add(m);
+        }
+      }
+
+      const sortedMins = [...candidateMinutes].sort((a, b) => a - b);
+      const minLeadCutoffMs = nowMs + 15 * 60 * 1000;
+      const slots = sortedMins.map((startMin) => {
+        const time = formatMinutesToTimeLabel(startMin);
+        const startInstant = buildIstInstant(ymd, startMin, timeZone);
+        const slotStartMs = startInstant.getTime();
+        const slotEndMs = slotStartMs + durationMinutes * 60 * 1000;
+
+        if (slotStartMs < minLeadCutoffMs) {
+          return { time, isoStart: startInstant.toISOString(), available: false, reason: 'Past or too soon' };
+        }
+        const blockedByOverride = partialOverrides.some(
+          (ov) => startMin < ov.endMin && startMin + durationMinutes > ov.startMin,
+        );
+        if (blockedByOverride) {
+          return { time, isoStart: startInstant.toISOString(), available: false, reason: 'Companion unavailable' };
+        }
+        const blockedByBooking = busyWindows.some(
+          (bw) => bw.startMs < slotEndMs && bw.endMs > slotStartMs,
+        );
+        if (blockedByBooking) {
+          return { time, isoStart: startInstant.toISOString(), available: false, reason: 'Already booked' };
+        }
+        return { time, isoStart: startInstant.toISOString(), available: true };
+      });
+
+      const anyAvailable = slots.some((s) => s.available);
+      daysResult.push({
+        date: ymd,
+        dayName,
+        status: anyAvailable ? status : 'no_slots',
+        reason: anyAvailable ? reason : reason || 'All slots on this date are booked or past.',
+        slots,
+      });
+    }
+
+    return {
+      companionId: companion.id,
+      timeZone,
+      schedulePublished: hasWeeklySchedule || customSlots.length > 0,
+      isAvailable: Boolean(companion.isAvailable || companion.isOnline),
+      hourlyRate,
+      sessionDuration: companion.sessionDuration,
+      vacationMode: vacation?.enabled
+        ? { enabled: true, awayFrom: vacation.awayFrom || null, returnOn: vacation.returnOn || null }
+        : { enabled: false },
+      days: daysResult,
+    };
   }
 
   // ── POST /api/v1/internal/companions/:id/reviews ───────────────────────────
@@ -309,27 +616,42 @@ export class InternalService {
   }
 
   // ── SANITIZE PUBLIC COMPANION PROFILE ─────────────────────────────────────
-  private sanitizeCompanionPublic(c: any) {
+  private sanitizeCompanionPublic(c: any, masterBundle?: any) {
     const hourlyRate = c.hourlyRate === null || c.hourlyRate === undefined ? null : Number(c.hourlyRate);
+    const validHourlyRate = hourlyRate !== null && Number.isFinite(hourlyRate) && hourlyRate > 0 ? hourlyRate : null;
 
-    const availabilitySlots = (c.weeklySchedules || []).map((ws: any) => ({
-      day: ws.day,
-      active: ws.active,
-      times: ws.times,
-    }));
+    const availabilitySlots = orderWeeklySchedules(c.weeklySchedules || []);
+    const services = buildCompanionServicesAndPricing(
+      validHourlyRate,
+      c.categories || [],
+      c.sessionDuration,
+      masterBundle,
+      MasterDataService.resolveCategoryEnum,
+    );
+    const startingRate =
+      services.length > 0
+        ? Math.min(...services.map((s) => s.hourlyRate))
+        : null;
 
     const rawReviews = c.reviews || [];
-    const reviewAvg = Number(c.rating) || 5.0;
-    const reviewCount = c.totalReviews || rawReviews.length;
+    const reviewCount = Number(c.totalReviews) || rawReviews.length;
+    const rawRating = Number(c.rating) || 0;
+    const reviewAvg =
+      reviewCount > 0
+        ? (rawRating > 0
+            ? rawRating
+            : Number(
+                (
+                  rawReviews.reduce((acc: number, r: any) => acc + Number(r.rating || 0), 0) /
+                  Math.max(1, rawReviews.length)
+                ).toFixed(1),
+              ))
+        : 0;
 
     const formattedReviews = {
-      average: reviewAvg > 0 ? reviewAvg : 5.0,
+      average: reviewAvg,
       count: reviewCount,
-      categories: {
-        punctuality: 5.0,
-        communication: 5.0,
-        behavior: 4.9,
-      },
+      categories: null,
       items: rawReviews.map((r: any) => ({
         id: r.id,
         author: r.customerInitials || 'Customer',
@@ -341,28 +663,101 @@ export class InternalService {
       })),
     };
 
+    const verifications: Array<{ label: string; icon: string; color: string }> = [];
+    if (c.verificationStatus === 'approved') {
+      verifications.push({ label: 'ID Verified', icon: 'badge-account-horizontal-outline', color: '#10B981' });
+    }
+    if (c.phone || c.verificationStatus === 'approved') {
+      verifications.push({ label: 'Phone Verified', icon: 'phone-check-outline', color: '#10B981' });
+    }
+    if (c.kyc?.policeVerificationUrl) {
+      verifications.push({ label: 'Background Checked', icon: 'shield-account-outline', color: '#10B981' });
+    }
+
+    const showAge = c.settings?.showAge !== false;
+    const computedAge =
+      showAge && c.dateOfBirth
+        ? Math.floor((Date.now() - new Date(c.dateOfBirth).getTime()) / (365.25 * 24 * 3600 * 1000))
+        : null;
+
+    const vacationMode = c.vacationMode?.enabled
+      ? {
+          enabled: true,
+          awayFrom: c.vacationMode.awayFrom || null,
+          returnOn: c.vacationMode.returnOn || null,
+        }
+      : { enabled: false };
+
+    const scheduleSummary = buildScheduleSummary(availabilitySlots, vacationMode);
+    const travelPreference = buildPublicTravelPreference(c);
+    const rules = buildPublicBookingRules(c);
+    const cancellationPolicy =
+      extractLocalizedText(masterBundle?.systemConfig?.cancellationPolicy) ||
+      'Free cancellation 48h+ before session; 50% refund 24–48h prior.';
+    const memberSince = c.createdAt
+      ? new Date(c.createdAt).toLocaleDateString('en-US', { month: 'short', year: 'numeric' })
+      : null;
+
+    const onlineNow = Boolean(c.isOnline || c.isAvailable);
+    const lastActive = onlineNow
+      ? 'Online'
+      : c.lastActiveAt
+        ? `Last active ${new Date(c.lastActiveAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}`
+        : null;
+
     return {
       id: c.id,
-      displayName: c.displayName,
-      name: c.displayName,
-      tagline: c.tagline,
-      bio: c.bio,
-      gender: c.gender,
-      city: c.city,
-      hourlyRate,
-      sessionDuration: c.sessionDuration,
-      rating: Number(c.rating),
-      totalReviews: c.totalReviews,
-      totalSessions: c.totalSessions,
-      isAvailable: c.isAvailable,
-      isOnline: Boolean(c.isOnline || c.isAvailable),
+      displayName: c.displayName || null,
+      name: c.displayName || null,
+      age: computedAge && computedAge >= 18 && computedAge <= 100 ? computedAge : null,
+      tagline: c.tagline || null,
+      bio: c.bio || null,
+      gender: c.gender || null,
+      city: c.city || null,
+      hourlyRate: hourlyRate,
+      startingRate,
+      sessionDuration: c.sessionDuration ?? null,
+      rating: reviewAvg,
+      totalReviews: reviewCount,
+      totalSessions: c.totalSessions ?? 0,
+      trustScore:
+        c.trustScore !== undefined && c.trustScore !== null && Number.isFinite(Number(c.trustScore))
+          ? Number(c.trustScore)
+          : null,
+      responseRate:
+        c.responseRate !== undefined && c.responseRate !== null && Number.isFinite(Number(c.responseRate))
+          ? Number(c.responseRate)
+          : null,
+      responseTime: null,
+      isAvailable: Boolean(c.isAvailable),
+      isOnline: onlineNow,
+      lastActive,
       photoUrl: c.photoUrl || null,
+      verificationStatus: c.verificationStatus || null,
+      verifications,
+      memberSince,
+      travelPreference,
+      schedule: scheduleSummary,
+      rules,
+      cancellationPolicy,
       serviceAreas: (c.serviceAreas || []).map((sa: any) => ({
         id: sa.id,
         area: sa.area,
         city: sa.city,
       })),
       categories: (c.categories || []).map((cat: any) => cat.category),
+      services,
+      pricing: services.map((s) => ({
+        id: s.id,
+        category: s.category,
+        activityId: s.activityId,
+        activity: s.activity,
+        price: s.price,
+        hourlyRate: s.hourlyRate,
+        unit: s.unit,
+        icon: s.icon,
+        durationMinutes: s.durationMinutes,
+      })),
       languages: (c.languages || []).map((l: any) => ({
         language: l.language,
         proficiency: l.proficiency,
@@ -373,6 +768,14 @@ export class InternalService {
         sortOrder: p.sortOrder,
       })),
       availabilitySlots,
+      availability: {
+        schedulePublished: availabilitySlots.length > 0 || (c.customSlots?.length || 0) > 0,
+        isLiveAvailable: onlineNow,
+        sessionDurationMinutes: c.sessionDuration ?? null,
+        weeklySchedule: availabilitySlots,
+        vacationMode,
+        blockedDatesCount: Array.isArray(c.dateOverrides) ? c.dateOverrides.length : 0,
+      },
       reviews: formattedReviews,
     };
   }

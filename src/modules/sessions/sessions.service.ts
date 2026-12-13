@@ -1,4 +1,15 @@
-import { Injectable, NotFoundException, BadRequestException, Logger, Optional, ServiceUnavailableException, Inject, forwardRef } from '@nestjs/common';
+import {
+  Injectable,
+  NotFoundException,
+  BadRequestException,
+  ConflictException,
+  Logger,
+  Optional,
+  ServiceUnavailableException,
+  Inject,
+  forwardRef,
+} from '@nestjs/common';
+import { UpdateSessionLocationDto } from './dto/location.dto';
 import { PrismaService } from '../../prisma/prisma.service';
 import { NotificationsGateway } from '../notifications/notifications.gateway';
 import { InternalBridgeService } from '../internal/internal-bridge.service';
@@ -29,6 +40,7 @@ export class SessionsService {
   private reconciliationRunning = false;
   private reviewSyncRunning = false;
   private readonly lastReconciledStatuses = new Map<string, string>();
+  private readonly lastLocationTimestampBySession = new Map<string, number>();
 
   constructor(
     private prisma: PrismaService,
@@ -434,13 +446,14 @@ export class SessionsService {
 
     await this._finalizeEarnings(companionId, session.id, confirmed, session);
 
-    // S2S cross-backend sync to Customer Backend
+    // S2S cross-backend sync to Customer Backend (early end)
     if (session.requestId) {
       await this.notifyCustomerBackendOfSessionUpdate(session.requestId, {
         status: 'completed',
         sessionId: session.id,
       }).catch(() => this.logger.warn('Failed to sync session completion to Customer Backend.'));
     }
+    this.notifyAdminLocationStop(session.requestId || session.id, companionId, 'session_ended_early').catch(() => {});
 
     return this.toSessionResponse(updated);
   }
@@ -480,6 +493,7 @@ export class SessionsService {
         sessionId: session.id,
       }).catch(() => this.logger.warn('Failed to sync session cancellation to Customer Backend.'));
     }
+    this.notifyAdminLocationStop(session.requestId || session.id, companionId, 'session_cancelled').catch(() => {});
 
     return this.toSessionResponse(updated);
   }
@@ -513,6 +527,7 @@ export class SessionsService {
       `No-show reported for your session at ${session.venueName}. Our team will review within 24h.`,
       { sessionId: session.id },
     );
+    this.notifyAdminLocationStop(session.requestId || session.id, companionId, 'session_no_show').catch(() => {});
 
     return this.toSessionResponse(updated);
   }
@@ -546,6 +561,7 @@ export class SessionsService {
         sessionId: session.id,
       }).catch(() => this.logger.warn('Failed to sync session completion to Customer Backend.'));
     }
+    this.notifyAdminLocationStop(session.requestId || session.id, companionId, 'session_completed').catch(() => {});
 
     return this.toSessionResponse(updated);
   }
@@ -888,15 +904,128 @@ export class SessionsService {
     return { relayed: res.ok, callId: payload.callId, event: payload.event };
   }
 
-  async updateLocation(companionId: string, sessionId: string, lat: number, lng: number) {
-    const session = await this.findSessionOrThrow(companionId, sessionId);
-    if (!['upcoming', 'checked_in', 'active'].includes(session.status)) throw new BadRequestException('Location sharing requires active session');
-    return { success: true, lat, lng, timestamp: new Date().toISOString() };
+  private async notifyAdminLocationStop(bookingId: string, companionId: string, reason: string) {
+    const adminBackendUrl = (process.env.ADMIN_API_URL || '').replace(/\/+$/, '');
+    const internalToken = process.env.INTERNAL_SERVICE_SECRET;
+    if (!adminBackendUrl || !internalToken) return false;
+    try {
+      const res = await fetch(`${adminBackendUrl}/api/internal/sessions/location/stop`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-internal-service-key': internalToken,
+        },
+        body: JSON.stringify({
+          bookingId,
+          userId: companionId,
+          userType: 'COMPANION',
+          reason,
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
   }
 
-  async stopLocationSharing(companionId: string, sessionId: string) {
-    await this.findSessionOrThrow(companionId, sessionId);
-    return { success: true, message: 'Location sharing stopped early' };
+  async updateLocation(companionId: string, sessionId: string, dto: UpdateSessionLocationDto) {
+    const session = await this.findSessionOrThrow(companionId, sessionId);
+    if (!['pre_arrival', 'checked_in', 'active', 'extending'].includes(session.status)) {
+      throw new ConflictException('Live location sharing is restricted to active sessions.');
+    }
+    if (dto.consentGranted === false) {
+      return this.stopLocationSharing(companionId, sessionId, 'consent_revoked');
+    }
+
+    const latitude = dto.latitude ?? dto.lat;
+    const longitude = dto.longitude ?? dto.lng;
+    if (
+      typeof latitude !== 'number' ||
+      !Number.isFinite(latitude) ||
+      Math.abs(latitude) > 90 ||
+      typeof longitude !== 'number' ||
+      !Number.isFinite(longitude) ||
+      Math.abs(longitude) > 180
+    ) {
+      throw new BadRequestException('Valid GPS latitude and longitude are required.');
+    }
+
+    const pingDate = dto.timestamp ? new Date(dto.timestamp) : new Date();
+    if (!Number.isFinite(pingDate.getTime())) {
+      throw new BadRequestException('Invalid location timestamp.');
+    }
+    const pingMs = pingDate.getTime();
+    const prevMs = this.lastLocationTimestampBySession.get(session.id) ?? 0;
+    if (pingMs <= prevMs) {
+      return {
+        success: true,
+        accepted: false,
+        reason: 'stale_or_out_of_order_ping',
+        timestamp: pingDate.toISOString(),
+      };
+    }
+
+    const adminBackendUrl = (process.env.ADMIN_API_URL || '').replace(/\/+$/, '');
+    const internalToken = process.env.INTERNAL_SERVICE_SECRET;
+    if (!adminBackendUrl || !internalToken) {
+      throw new ServiceUnavailableException('Admin safety telemetry service is not configured.');
+    }
+
+    const res = await fetch(`${adminBackendUrl}/api/internal/sessions/location/sync`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-internal-service-key': internalToken,
+      },
+      body: JSON.stringify({
+        bookingId: session.requestId || session.id,
+        userId: companionId,
+        userType: 'COMPANION',
+        latitude,
+        longitude,
+        accuracy: dto.accuracy,
+        timestamp: pingDate.toISOString(),
+        consentGranted: true,
+        provider: dto.provider || 'gps',
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+
+    if (res.status === 409) {
+      throw new ConflictException('Location sharing is closed because this booking is no longer active.');
+    }
+    if (!res.ok) {
+      throw new ServiceUnavailableException('Admin safety map did not confirm the live location update.');
+    }
+
+    this.lastLocationTimestampBySession.set(session.id, pingMs);
+    return {
+      success: true,
+      accepted: true,
+      lat: latitude,
+      lng: longitude,
+      latitude,
+      longitude,
+      accuracy: dto.accuracy ?? null,
+      timestamp: pingDate.toISOString(),
+    };
+  }
+
+  async stopLocationSharing(companionId: string, sessionId: string, reason = 'stopped_by_user') {
+    const session = await this.findSessionOrThrow(companionId, sessionId);
+    const adminSynced = await this.notifyAdminLocationStop(
+      session.requestId || session.id,
+      companionId,
+      reason,
+    );
+    return {
+      success: true,
+      stopped: true,
+      adminSynced,
+      stoppedAt: new Date().toISOString(),
+      message: 'Location sharing stopped early',
+    };
   }
 
   // ── Helpers ───────────────────────────────────────────────────────────────
