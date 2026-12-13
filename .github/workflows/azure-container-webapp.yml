@@ -3,17 +3,34 @@ name: Build and deploy CoBuddy Companion API
 on:
   push:
     branches: ["main"]
+  pull_request:
+    branches: ["main"]
   workflow_dispatch:
 
 permissions:
   contents: read
-  packages: write
 
 env:
   AZURE_WEBAPP_NAME: cobuddy-companion-api-avinash
 
 jobs:
+  verify-readiness-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: node --test scripts/check-azure-ready.test.cjs
+
   build-and-deploy:
+    needs: verify-readiness-check
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-latest
 
     steps:
@@ -50,3 +67,6 @@ jobs:
           app-name: ${{ env.AZURE_WEBAPP_NAME }}
           publish-profile: ${{ secrets.AZURE_WEBAPP_PUBLISH_PROFILE }}
           images: ${{ steps.image.outputs.name }}:${{ github.sha }}
+
+      - name: Check deployed Companion API, database and Redis
+        run: node scripts/check-azure-ready.cjs
