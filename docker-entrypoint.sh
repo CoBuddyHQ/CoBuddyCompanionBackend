@@ -7,39 +7,21 @@ echo " Environment: ${NODE_ENV:-development}           "
 echo "================================================="
 echo ""
 
-echo "[1/4] Checking dependencies..."
-if [ ! -d "node_modules" ] || [ ! -f "node_modules/.bin/prisma" ]; then
-  echo "      Installing clean dependencies with npm ci..."
-  npm ci
-fi
-
-echo ""
-echo "[2/4] Generating Prisma Client..."
-npx prisma generate
-
-echo ""
-echo "[3/4] Running database sync / migrations..."
+# Install packages and generate the client at image build time. A production
+# restart must not need registry access or change the locked dependency tree.
 if [ "$NODE_ENV" = "production" ]; then
-  echo "      Applying Prisma migrations (production)..."
-  # SAFE: production applies the reviewed SQL migration files only.
-  npx prisma migrate deploy
-  if [ $? -ne 0 ]; then
-    echo "ERROR: Prisma migrate deploy failed. Container will not start to protect data integrity."
+  if [ ! -x node_modules/.bin/prisma ] || [ ! -f node_modules/.prisma/client/index.js ]; then
+    echo "ERROR: Prisma CLI or generated client missing from the runtime image." >&2
     exit 1
   fi
-  echo ""
-  echo "[4/4] Starting NestJS in Production mode..."
-  echo "      Port: 4001"
-  echo "      Health: http://localhost:4001/health"
-  echo ""
-  exec node dist/main
+  echo "Applying reviewed database migrations..."
+  ./node_modules/.bin/prisma migrate deploy
 else
-  echo "      Syncing schema without accepting destructive data loss (development)..."
-  npx prisma db push
-  echo ""
-  echo "[4/4] Starting NestJS application..."
-  echo "      Port: 4001"
-  echo "      Health: http://localhost:4001/health"
-  echo ""
-  exec node dist/main
+  if [ ! -x node_modules/.bin/prisma ]; then
+    npm ci
+  fi
+  ./node_modules/.bin/prisma generate
+  ./node_modules/.bin/prisma db push
 fi
+echo "Starting Companion API..."
+exec node dist/main
