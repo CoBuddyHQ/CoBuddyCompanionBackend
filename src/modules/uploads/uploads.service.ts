@@ -21,7 +21,7 @@ export class UploadsService {
     const apiKey = String(this.config.get('CLOUDINARY_API_KEY') || '').trim();
     const apiSecret = String(this.config.get('CLOUDINARY_API_SECRET') || '').trim();
     const isPlaceholder = (val: string) =>
-      !val || /^(YOUR_|REPLACE_|<|changeme|example)/i.test(val);
+      !val || /^(YOUR[_-]|REPLACE[_-]|PLACEHOLDER|<|changeme|example)/i.test(val);
     if (!isPlaceholder(cloudName) && !isPlaceholder(apiKey) && !isPlaceholder(apiSecret)) {
       cloudinary.config({
         cloud_name: cloudName,
