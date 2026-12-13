@@ -15,6 +15,10 @@ export class CreateInternalBookingRequestDto {
   @IsNotEmpty()
   bookingId: string;
 
+  @IsOptional()
+  @IsString()
+  bookingRef?: string;
+
   @IsString()
   @IsNotEmpty()
   companionId: string;

@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException, BadRequestException, Logger, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { ProgressEngineService } from '../kyc/progress-engine.service';
+import { InternalBridgeService } from '../internal/internal-bridge.service';
 import { MasterDataService } from '../master-data/master-data.service';
 import { Category } from '@prisma/client';
 import {
@@ -49,6 +50,7 @@ export class ProfileService {
     private prisma: PrismaService,
     private progressEngine: ProgressEngineService,
     @Optional() private readonly masterData?: MasterDataService,
+    @Optional() private readonly internalBridge?: InternalBridgeService,
   ) {}
 
   // ─── Update Work Preference ────────────────────────────────────────────────
@@ -350,6 +352,15 @@ export class ProfileService {
         galleryPhotos: { orderBy: { sortOrder: 'asc' } },
       },
     });
+    this.internalBridge
+      ?.syncCompanionProfileToAdmin({
+        id: companion.id,
+        name: companion.displayName || undefined,
+        phone: companion.phone || undefined,
+        city: companion.city || undefined,
+        accountStatus: companion.accountStatus,
+      })
+      .catch(() => {});
     return await this.toProfileResponse(companion);
   }
 
@@ -449,12 +460,45 @@ export class ProfileService {
       throw new BadRequestException(`Select at most ${areaLimits.max} service areas.`);
     }
 
+    const hasLat = dto.latitude !== undefined;
+    const hasLng = dto.longitude !== undefined;
+    if (hasLat !== hasLng) {
+      throw new BadRequestException('Both latitude and longitude are required for service center coordinates.');
+    }
+
     await this.prisma.$transaction(async (tx) => {
-      if (dto.city !== undefined || dto.willingToTravel !== undefined) {
-        const updateData: any = {};
-        if (dto.city !== undefined) updateData.city = dto.city;
-        if (dto.willingToTravel !== undefined) updateData.willingToTravel = dto.willingToTravel;
-        
+      const existing = await tx.companion.findUnique({
+        where: { id: companionId },
+        select: { city: true, workPreferences: true },
+      });
+      if (!existing) {
+        throw new NotFoundException('Companion not found');
+      }
+
+      const updateData: any = {};
+      if (dto.city !== undefined) updateData.city = dto.city;
+      if (dto.willingToTravel !== undefined) updateData.willingToTravel = dto.willingToTravel;
+      if (dto.travelRadius !== undefined) {
+        const clampedRadius = Math.min(50, Math.max(1, Math.round(Number(dto.travelRadius))));
+        updateData.travelRadius = clampedRadius;
+      }
+      if (hasLat && hasLng) {
+        const existingPrefs =
+          existing.workPreferences && typeof existing.workPreferences === 'object' && !Array.isArray(existing.workPreferences)
+            ? (existing.workPreferences as Record<string, any>)
+            : {};
+        updateData.workPreferences = {
+          ...existingPrefs,
+          serviceCenter: {
+            latitude: Number(dto.latitude),
+            longitude: Number(dto.longitude),
+            label: (dto.centerLabel || dto.city || existing.city || '').trim() || undefined,
+            updatedAt: new Date().toISOString(),
+          },
+        };
+      }
+
+      if (Object.keys(updateData).length > 0) {
         await tx.companion.update({
           where: { id: companionId },
           data: updateData,
@@ -465,8 +509,7 @@ export class ProfileService {
       if (areasToUpdate !== undefined) {
         await tx.companionServiceArea.deleteMany({ where: { companionId } });
         if (areasToUpdate.length > 0) {
-          const companion = await tx.companion.findUnique({ where: { id: companionId }, select: { city: true } });
-          const currentCity = dto.city ?? companion?.city ?? '';
+          const currentCity = dto.city ?? existing.city ?? '';
           const uniqueAreas = Array.from(new Set(areasToUpdate.map((a: string) => a.trim()).filter(Boolean)));
           
           await tx.companionServiceArea.createMany({
@@ -669,6 +712,16 @@ export class ProfileService {
       dateOfBirth: companion.dateOfBirth ? new Date(companion.dateOfBirth).toISOString() : null,
       boundariesAccepted: companion.boundariesAccepted ?? false,
       termsAccepted: companion.termsAccepted ?? false,
+      willingToTravel: companion.willingToTravel ?? true,
+      travelRadius: companion.travelRadius ?? 10,
+      serviceCenter:
+        companion.workPreferences &&
+        typeof companion.workPreferences === 'object' &&
+        !Array.isArray(companion.workPreferences) &&
+        typeof (companion.workPreferences as any).serviceCenter?.latitude === 'number' &&
+        typeof (companion.workPreferences as any).serviceCenter?.longitude === 'number'
+          ? (companion.workPreferences as any).serviceCenter
+          : null,
       workPreference: companion.workPreferences ?? null,
       commActivity: companion.commActivityPrefs ?? null,
       venuePreferences: companion.venuePreferences ?? [],

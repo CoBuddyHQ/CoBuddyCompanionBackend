@@ -11,8 +11,16 @@ export interface BookingStatusSyncPayload {
   newEnd?: string;
   companionId?: string;
   sessionId?: string;
+  companionSessionId?: string;
   companionEarnings?: number;
   startedAt?: string;
+  endedAt?: string;
+  eventTimestamp?: string;
+  actorType?: 'CUSTOMER' | 'COMPANION' | 'ADMIN' | 'SYSTEM';
+  actorId?: string;
+  endedByActorType?: 'CUSTOMER' | 'COMPANION' | 'ADMIN' | 'SYSTEM';
+  endedByActorId?: string;
+  sourceEvent?: string;
   extraMinutes?: number;
 }
 
@@ -263,8 +271,35 @@ export class InternalBridgeService {
     }
   }
 
+  async syncCompanionProfileToAdmin(payload: {
+    id: string;
+    name?: string;
+    phone?: string;
+    city?: string;
+    accountStatus?: string;
+  }): Promise<boolean> {
+    if (!this.internalSecret || !payload?.id) return false;
+    const url = `${this.adminApiUrl}/api/internal/companions/sync`;
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Internal-Service-Key': this.internalSecret,
+          'X-Correlation-Id': crypto.randomUUID(),
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(12000),
+      });
+      return res.ok;
+    } catch (e: any) {
+      this.logger.warn(`Failed to sync companion profile to Admin: ${e.message}`);
+      return false;
+    }
+  }
+
   /**
-   * Syncs a companion dispute to Admin Backend.
+   * Syncs a companion's dispute to Admin Backend.
    */
   async syncDisputeToAdmin(payload: {
     bookingId: string;

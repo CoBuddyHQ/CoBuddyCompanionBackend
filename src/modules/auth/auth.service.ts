@@ -10,6 +10,7 @@ import {
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../prisma/prisma.service';
+import { createScopedAppealToken } from '../../common/utils/appeal-token.util';
 import { QA_TEST_OTP, isReservedTestOtp, isTestOtpAllowed, isTestPhoneAllowlisted } from '../../common/utils/otp-test.util';
 import * as bcrypt from 'bcrypt';
 import {
@@ -113,11 +114,45 @@ export class AuthService {
       if (companion.deletedAt || companion.accountStatus === 'deleted') {
         throw new ForbiddenException('This companion account has been deleted. Please contact support.');
       }
-      if (companion.accountStatus === 'suspended') {
-        throw new ForbiddenException('This companion account is temporarily suspended. Please contact support.');
-      }
-      if (companion.accountStatus === 'deactivated') {
-        throw new ForbiddenException('This companion account is deactivated. Please contact support to reactivate.');
+      if (companion.accountStatus === 'suspended' || companion.accountStatus === 'deactivated') {
+        const isSuspended = companion.accountStatus === 'suspended';
+        const message = isSuspended
+          ? 'This companion account is temporarily suspended. Please contact support.'
+          : 'This companion account is deactivated. Please contact support to reactivate.';
+        const appealToken = createScopedAppealToken(companion.id, companion.accountStatus);
+        let moderationState: any = null;
+        const adminUrl = process.env.ADMIN_API_URL?.replace(/\/+$/, '');
+        const secret = process.env.INTERNAL_SERVICE_SECRET;
+        if (adminUrl && secret && typeof fetch === 'function') {
+          try {
+            const res = await fetch(
+              `${adminUrl}/api/internal/moderation/account-state/COMPANION/${encodeURIComponent(companion.id)}`,
+              {
+                headers: { 'x-internal-service-key': secret },
+                signal: AbortSignal.timeout(3000),
+              },
+            );
+            if (res.ok) {
+              moderationState = await res.json();
+            }
+          } catch {
+            moderationState = null;
+          }
+        }
+        const exc = new ForbiddenException({
+          statusCode: 403,
+          code: isSuspended ? 'ACCOUNT_SUSPENDED' : 'ACCOUNT_DEACTIVATED',
+          message,
+          accountStatus: companion.accountStatus,
+          reason: moderationState?.activeBan?.reason || null,
+          reviewStatus: moderationState?.latestAppeal?.status || null,
+          appealEligible: true,
+          latestAppeal: moderationState?.latestAppeal || null,
+          policyViolation: moderationState?.policyViolation || null,
+          appealToken,
+        });
+        exc.message = message;
+        throw exc;
       }
     } else {
       companion = await this.prisma.companion.create({

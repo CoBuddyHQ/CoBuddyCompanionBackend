@@ -22,10 +22,129 @@ describe('InternalService public profile contract', () => {
     });
 
     expect(publicProfile.hourlyRate).toBeNull();
+    expect(publicProfile.startingRate).toBeNull();
+    expect(publicProfile.pricing).toEqual([]);
+    expect(publicProfile.services).toEqual([]);
     expect(publicProfile.city).toBeNull();
     expect(publicProfile.isAvailable).toBe(false);
     expect(publicProfile.isOnline).toBe(false);
     expect(publicProfile.rating).toBe(0);
+    expect(publicProfile.reviews.average).toBe(0);
+    expect(publicProfile.reviews.count).toBe(0);
+    expect(publicProfile.reviews.categories).toBeNull();
+    expect(publicProfile.schedule).toBeNull();
+    expect(publicProfile.travelPreference).toBeNull();
+  });
+
+  it('never leaks private contact or KYC fields and builds real pricing and rules from DB', () => {
+    const service = new InternalService({} as any, {} as any);
+    const publicProfile = (service as any).sanitizeCompanionPublic({
+      id: 'comp-qa',
+      displayName: 'QA Buddy',
+      phone: '+919999999999',
+      email: 'private@example.com',
+      dateOfBirth: new Date('1996-01-01'),
+      settings: { showAge: false, showInSearch: true },
+      hourlyRate: 600,
+      sessionDuration: 60,
+      willingToTravel: true,
+      travelRadius: 10,
+      boundariesAccepted: true,
+      verificationStatus: 'approved',
+      venuePreferences: ['cafe'],
+      city: 'Mumbai',
+      rating: 4.7,
+      totalReviews: 3,
+      totalSessions: 3,
+      isAvailable: true,
+      isOnline: true,
+      weeklySchedules: [],
+      serviceAreas: [{ id: 'sa-1', area: 'Bandra', city: 'Mumbai' }],
+      categories: [{ category: 'events' }, { category: 'bookstore' }],
+      languages: [{ language: 'English', proficiency: 'fluent' }],
+      galleryPhotos: [],
+      kyc: { policeVerificationUrl: '/private/police.pdf', maskedPan: 'ABCDE1234F' },
+    });
+
+    expect((publicProfile as any).phone).toBeUndefined();
+    expect((publicProfile as any).email).toBeUndefined();
+    expect((publicProfile as any).kyc).toBeUndefined();
+    expect(publicProfile.age).toBeNull();
+    expect(publicProfile.startingRate).toBe(600);
+    expect(publicProfile.pricing.some((p: any) => p.activity === 'Experience')).toBe(false);
+    expect(publicProfile.pricing.map((p: any) => p.category)).toEqual(['events', 'bookstore']);
+    expect(publicProfile.travelPreference).toContain('10 km');
+    expect(publicProfile.availability.schedulePublished).toBe(false);
+    expect(publicProfile.schedule).toBeNull();
+    expect(publicProfile.rules).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('Public venues only'),
+        expect.stringContaining('60 minutes'),
+      ]),
+    );
+    expect(publicProfile.verifications.map((v: any) => v.label)).toEqual([
+      'ID Verified',
+      'Phone Verified',
+      'Background Checked',
+    ]);
+  });
+
+  it('enforces weekly schedules, vacation, date overrides, and active booking conflicts in getCompanionAvailability', async () => {
+    const prisma = {
+      companion: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'comp-shyam',
+          hourlyRate: 799,
+          sessionDuration: 90,
+          isAvailable: true,
+          isOnline: true,
+          weeklySchedules: [
+            { day: 'Sat', active: true, times: '09:00 AM - 02:00 PM' },
+            { day: 'Thu', active: false, times: '10:00 AM - 06:00 PM' },
+          ],
+          customSlots: [],
+          dateOverrides: [
+            { id: 'ov-1', startDate: '2026-12-26', endDate: '2026-12-26', fullDay: true, reason: 'Leave' },
+          ],
+          vacationMode: { enabled: true, awayFrom: '2026-12-20', returnOn: '2026-12-21' },
+          categories: [{ category: 'movies' }],
+        }),
+      },
+      session: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'sess-1',
+            // 2026-12-19 10:00 AM IST = 04:30 UTC
+            scheduledStart: new Date('2026-12-19T04:30:00.000Z'),
+            scheduledEnd: new Date('2026-12-19T05:30:00.000Z'),
+          },
+        ]),
+      },
+      bookingRequest: {
+        findMany: jest.fn().mockResolvedValue([]),
+      },
+    };
+    const service = new InternalService(prisma as any, {} as any);
+    const res = await service.getCompanionAvailability('comp-shyam', {
+      startDate: '2026-12-17', // Thursday -> Sat is 2026-12-19, Vacation is 20-21, blocked override is 26
+      days: 10,
+      durationHours: 1,
+    });
+
+    const thu = res.days.find((d) => d.date === '2026-12-17');
+    const satBooked = res.days.find((d) => d.date === '2026-12-19');
+    const vacDay = res.days.find((d) => d.date === '2026-12-20');
+    const blockedDay = res.days.find((d) => d.date === '2026-12-26');
+
+    expect(thu?.status).toBe('day_off');
+    expect(satBooked?.status).toBe('available');
+    const slot10am = satBooked?.slots.find((s) => s.time === '10:00 AM');
+    const slot11am = satBooked?.slots.find((s) => s.time === '11:00 AM');
+    expect(slot10am?.available).toBe(false);
+    expect(slot10am?.reason).toBe('Already booked');
+    expect(slot11am?.available).toBe(true);
+    expect(vacDay?.status).toBe('vacation');
+    expect(blockedDay?.status).toBe('blocked_date');
   });
 
   it('exposes a companion who went live via availability as online', () => {
@@ -93,6 +212,61 @@ describe('InternalService companion reactivation boundary', () => {
     expect(prisma.companion.update).toHaveBeenCalledWith({
       where: { id: 'comp-1' },
       data: { accountStatus: 'active', deletedAt: null },
+    });
+  });
+
+  it('filters companions by customer distance against stored serviceCenter and travelRadius', async () => {
+    const prisma = {
+      companion: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'near-comp',
+            displayName: 'Near Buddy',
+            hourlyRate: 700,
+            travelRadius: 15,
+            workPreferences: {
+              serviceCenter: { latitude: 23.26, longitude: 77.42, label: 'Bhopal Center' },
+            },
+            settings: { showInSearch: true },
+            categories: [],
+            languages: [],
+            serviceAreas: [],
+            galleryPhotos: [],
+            weeklySchedules: [],
+          },
+          {
+            id: 'far-comp',
+            displayName: 'Far Buddy',
+            hourlyRate: 800,
+            travelRadius: 20,
+            workPreferences: {
+              serviceCenter: { latitude: 19.076, longitude: 72.8777, label: 'Mumbai' },
+            },
+            settings: { showInSearch: true },
+            categories: [],
+            languages: [],
+            serviceAreas: [],
+            galleryPhotos: [],
+            weeklySchedules: [],
+          },
+        ]),
+        count: jest.fn().mockResolvedValue(2),
+      },
+    };
+    const service = new InternalService(prisma as any, {} as any);
+    const result = await service.getCompanions({
+      lat: 23.2599,
+      lng: 77.4126,
+      maxDistance: 10,
+    });
+
+    expect(result.companions).toHaveLength(1);
+    expect(result.companions[0].id).toBe('near-comp');
+    expect(result.companions[0].distanceKm).toBeLessThan(2);
+    expect(result.companions[0].serviceCenter).toEqual({
+      latitude: 23.26,
+      longitude: 77.42,
+      label: 'Bhopal Center',
     });
   });
 });

@@ -103,9 +103,21 @@ export class UpdateServiceAreasDto {
   @IsOptional() @IsBoolean()
   willingToTravel?: boolean;
 
-  @ApiPropertyOptional()
-  @IsOptional() @IsNumber()
+  @ApiPropertyOptional({ minimum: 1, maximum: 50 })
+  @IsOptional() @Type(() => Number) @IsNumber() @Min(1) @Max(50)
   travelRadius?: number;
+
+  @ApiPropertyOptional({ minimum: -90, maximum: 90 })
+  @IsOptional() @Type(() => Number) @IsNumber() @Min(-90) @Max(90)
+  latitude?: number;
+
+  @ApiPropertyOptional({ minimum: -180, maximum: 180 })
+  @IsOptional() @Type(() => Number) @IsNumber() @Min(-180) @Max(180)
+  longitude?: number;
+
+  @ApiPropertyOptional()
+  @IsOptional() @IsString()
+  centerLabel?: string;
 }
 
 export class UpdatePricingDto {
