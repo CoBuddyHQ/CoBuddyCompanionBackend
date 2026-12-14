@@ -13,9 +13,13 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { createScopedAppealToken } from '../../common/utils/appeal-token.util';
 import { QA_TEST_OTP, isReservedTestOtp, isTestOtpAllowed, isTestPhoneAllowlisted } from '../../common/utils/otp-test.util';
 import * as bcrypt from 'bcrypt';
+import { randomInt } from 'node:crypto';
+import { sendMsg91Otp } from './msg91-otp';
+import { verifyMsg91WidgetPhone } from './msg91-widget';
 import {
   SendOtpDto,
   VerifyOtpDto,
+  VerifyWidgetOtpDto,
   SetPinDto,
   VerifyPinDto,
   RefreshTokenDto,
@@ -37,15 +41,24 @@ export class AuthService {
 
   async sendOtp(dto: SendOtpDto) {
     const isAllowlisted = isTestPhoneAllowlisted(dto.phone);
-    const expiresIn = parseInt(this.config.get('OTP_EXPIRES_IN_MINUTES') || '10');
+    const configuredExpiry = Number(this.config.get('OTP_EXPIRES_IN_MINUTES') || 10);
+    const expiresIn =
+      Number.isInteger(configuredExpiry) && configuredExpiry >= 1 && configuredExpiry <= 15
+        ? configuredExpiry
+        : 10;
 
     let otp: string;
     if (isAllowlisted) {
       otp = QA_TEST_OTP;
     } else {
-      throw new ServiceUnavailableException(
-        'SMS OTP delivery is unavailable because no SMS sender is integrated. Please contact support.',
-      );
+      do {
+        otp = String(randomInt(100000, 1000000));
+      } while (isReservedTestOtp(otp));
+
+      await sendMsg91Otp(dto.phone, otp, expiresIn, {
+        authKey: this.config.get<string>('MSG91_AUTH_KEY'),
+        templateId: this.config.get<string>('MSG91_OTP_TEMPLATE_ID'),
+      });
     }
 
     // Invalidate old OTPs and create fresh hash concurrently after computing hash
@@ -66,7 +79,7 @@ export class AuthService {
     this.logger.log(`OTP generated for ${maskedPhone}`);
 
     return {
-      message: 'QA test OTP prepared; no SMS was sent.',
+      message: isAllowlisted ? 'QA test OTP prepared; no SMS was sent.' : 'OTP sent by SMS.',
       expiresInMinutes: expiresIn,
     };
   }
@@ -98,13 +111,23 @@ export class AuthService {
       throw new UnauthorizedException('Invalid OTP');
     }
 
-    const [, companionResult] = await Promise.all([
-      this.prisma.oTPSession.update({
-        where: { id: session.id },
-        data: { verified: true },
-      }),
-      this.prisma.companion.findUnique({ where: { phone: dto.phone } }),
-    ]);
+    await this.prisma.oTPSession.update({
+      where: { id: session.id },
+      data: { verified: true },
+    });
+    return this.completeVerifiedPhoneLogin(dto);
+  }
+
+  async verifyWidgetOtp(dto: VerifyWidgetOtpDto) {
+    if (this.config.get<string>('MSG91_WIDGET_ENABLED') !== 'true') {
+      throw new ServiceUnavailableException('SMS verification is currently unavailable.');
+    }
+    await verifyMsg91WidgetPhone(dto.phone, dto.accessToken, this.config.get<string>('MSG91_AUTHKEY'));
+    return this.completeVerifiedPhoneLogin(dto);
+  }
+
+  private async completeVerifiedPhoneLogin(dto: { phone: string; deviceId?: string; deviceName?: string }) {
+    const companionResult = await this.prisma.companion.findUnique({ where: { phone: dto.phone } });
 
     // Get or create companion
     let companion = companionResult;

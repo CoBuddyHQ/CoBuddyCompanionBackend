@@ -11,6 +11,7 @@ import { AuthService } from './auth.service';
 import {
   SendOtpDto,
   VerifyOtpDto,
+  VerifyWidgetOtpDto,
   SetPinDto,
   VerifyPinDto,
   RefreshTokenDto,
@@ -35,7 +36,7 @@ export class AuthController {
   @Post('otp/send')
   @Throttle({ default: { limit: 5, ttl: 60000 } })
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Send OTP to phone number', description: 'Rate limited to 5/min. Dev OTP: 123456' })
+  @ApiOperation({ summary: 'Send OTP to phone number', description: 'Rate limited to 5 requests per minute.' })
   @ApiResponse({ status: 200, description: 'OTP sent successfully' })
   async sendOtp(@Body() dto: SendOtpDto) {
     return this.authService.sendOtp(dto);
@@ -55,6 +56,14 @@ export class AuthController {
   })
   async verifyOtp(@Body() dto: VerifyOtpDto) {
     return this.authService.verifyOtp(dto);
+  }
+
+  @Post('otp/widget/verify')
+  @Throttle({ default: { limit: 5, ttl: 60000 } })
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Verify MSG91 token and login/register companion' })
+  async verifyWidgetOtp(@Body() dto: VerifyWidgetOtpDto) {
+    return this.authService.verifyWidgetOtp(dto);
   }
 
   /**

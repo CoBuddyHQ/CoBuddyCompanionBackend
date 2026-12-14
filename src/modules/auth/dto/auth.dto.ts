@@ -43,6 +43,12 @@ export class VerifyOtpDto {
   deviceName?: string;
 }
 
+export class VerifyWidgetOtpDto extends SendOtpDto {
+  @IsString()
+  @Length(1, 8192)
+  accessToken: string;
+}
+
 export class SetPinDto {
   @ApiProperty({ example: '1234' })
   @IsNumberString()
