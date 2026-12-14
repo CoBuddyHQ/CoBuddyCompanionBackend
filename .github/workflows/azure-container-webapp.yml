@@ -24,9 +24,20 @@ jobs:
         with:
           node-version: "24"
       - run: node --test scripts/check-azure-ready.test.cjs
+      - run: python3 -m unittest discover -s scripts -p 'test_azure_startup.py'
+      - run: npm ci
+      - run: npx prisma generate
+        env:
+          DATABASE_URL: postgresql://dummy:dummy@127.0.0.1:5432/dummy
+      - run: npm run build
+      - run: npm test -- --runInBand
+      - run: npm audit --omit=dev --audit-level=high
 
   build-and-deploy:
     needs: verify-readiness-check
+    concurrency:
+      group: companion-api-production
+      cancel-in-progress: false
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     permissions:
       contents: read
@@ -69,4 +80,12 @@ jobs:
           images: ${{ steps.image.outputs.name }}:${{ github.sha }}
 
       - name: Check deployed Companion API, database and Redis
+        id: readiness
         run: node scripts/check-azure-ready.cjs
+
+      - name: Summarize Azure container startup failures
+        if: failure() && steps.readiness.outcome == 'failure'
+        timeout-minutes: 2
+        env:
+          AZURE_WEBAPP_PUBLISH_PROFILE: ${{ secrets.AZURE_WEBAPP_PUBLISH_PROFILE }}
+        run: python3 -I scripts/azure_startup.py

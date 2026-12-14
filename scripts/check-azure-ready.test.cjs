@@ -15,7 +15,7 @@ test('requires the intended Companion service, database and Redis', async () => 
   await checkReadiness({
     request: async () => {
       count++;
-      return Response.json(healthy);
+      return Response.json({ success: true, data: healthy });
     },
     delay: noDelay,
     report: () => {},
@@ -29,7 +29,7 @@ test('retries an Azure HTML 503 and succeeds only when the API is ready', async 
   await checkReadiness({
     request: async () => ++count === 1
       ? new Response('sensitive response body', { status: 503, headers: { 'Content-Type': 'text/html' } })
-      : Response.json(healthy),
+      : Response.json({ success: true, data: healthy }),
     delay: noDelay,
     report: (line) => messages.push(line),
   });
@@ -46,10 +46,25 @@ test('fails closed on a JSON 200 when Redis or the service identity is wrong', a
   ];
   for (const detail of variants) {
     await assert.rejects(checkReadiness({
-      request: async () => Response.json(detail),
+      request: async () => Response.json({ success: true, data: detail }),
       delay: noDelay,
       report: () => {},
       attempts: 2,
+    }), /did not become ready/);
+  }
+});
+
+test('rejects missing or failed envelopes and non-200 responses', async () => {
+  for (const [body, status] of [
+    [healthy, 200],
+    [{ success: false, data: healthy }, 200],
+    [{ success: true, data: healthy }, 202],
+    [{ success: true, data: healthy }, 503],
+  ]) {
+    await assert.rejects(checkReadiness({
+      request: async () => Response.json(body, { status }),
+      report: () => {},
+      attempts: 1,
     }), /did not become ready/);
   }
 });
