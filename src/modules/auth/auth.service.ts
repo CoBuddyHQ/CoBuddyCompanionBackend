@@ -4,6 +4,7 @@ import {
   UnauthorizedException,
   ForbiddenException,
   ConflictException,
+  ServiceUnavailableException,
   Logger,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
@@ -14,9 +15,11 @@ import { QA_TEST_OTP, isReservedTestOtp, isTestOtpAllowed, isTestPhoneAllowliste
 import * as bcrypt from 'bcrypt';
 import { randomInt } from 'node:crypto';
 import { sendMsg91Otp } from './msg91-otp';
+import { verifyMsg91WidgetPhone } from './msg91-widget';
 import {
   SendOtpDto,
   VerifyOtpDto,
+  VerifyWidgetOtpDto,
   SetPinDto,
   VerifyPinDto,
   RefreshTokenDto,
@@ -108,13 +111,23 @@ export class AuthService {
       throw new UnauthorizedException('Invalid OTP');
     }
 
-    const [, companionResult] = await Promise.all([
-      this.prisma.oTPSession.update({
-        where: { id: session.id },
-        data: { verified: true },
-      }),
-      this.prisma.companion.findUnique({ where: { phone: dto.phone } }),
-    ]);
+    await this.prisma.oTPSession.update({
+      where: { id: session.id },
+      data: { verified: true },
+    });
+    return this.completeVerifiedPhoneLogin(dto);
+  }
+
+  async verifyWidgetOtp(dto: VerifyWidgetOtpDto) {
+    if (this.config.get<string>('MSG91_WIDGET_ENABLED') !== 'true') {
+      throw new ServiceUnavailableException('SMS verification is currently unavailable.');
+    }
+    await verifyMsg91WidgetPhone(dto.phone, dto.accessToken, this.config.get<string>('MSG91_AUTHKEY'));
+    return this.completeVerifiedPhoneLogin(dto);
+  }
+
+  private async completeVerifiedPhoneLogin(dto: { phone: string; deviceId?: string; deviceName?: string }) {
+    const companionResult = await this.prisma.companion.findUnique({ where: { phone: dto.phone } });
 
     // Get or create companion
     let companion = companionResult;

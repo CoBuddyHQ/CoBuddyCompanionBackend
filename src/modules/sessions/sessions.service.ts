@@ -263,6 +263,7 @@ export class SessionsService {
   // ── POST /companion/sessions/:sessionId/checkin ───────────────────────────
   async checkIn(companionId: string, sessionId: string) {
     const session = await this.findSessionOrThrow(companionId, sessionId);
+    await this.assertBookingPaymentConfirmed(session);
     if (['checked_in', 'active', 'extending'].includes(session.status)) {
       return this.toSessionResponse(session);
     }
@@ -283,6 +284,7 @@ export class SessionsService {
   // ── POST /companion/sessions/:sessionId/verify-customer ───────────────────
   async verifyCustomer(companionId: string, sessionId: string, passCode: string) {
     const session = await this.findSessionOrThrow(companionId, sessionId);
+    await this.assertBookingPaymentConfirmed(session);
 
     const cleanInput = typeof passCode === 'string' ? passCode.trim() : '';
     const cleanSessionPass = (session.sessionPassCode || '').trim();
@@ -1061,6 +1063,26 @@ export class SessionsService {
   }
 
   // ── Helpers ───────────────────────────────────────────────────────────────
+
+  /** Require verified booking payment when a session is linked to a booking request */
+  private async assertBookingPaymentConfirmed(session: any) {
+    let request = session?.request;
+    if (!request && session?.requestId && this.prisma?.bookingRequest?.findUnique) {
+      request = await this.prisma.bookingRequest.findUnique({
+        where: { id: session.requestId },
+        select: { paymentStatus: true, status: true },
+      });
+    }
+    if (!request && session?.requestId) {
+      throw new BadRequestException('Booking payment verification is unavailable for this session.');
+    }
+    if (request) {
+      const payment = String(request.paymentStatus || '').toLowerCase();
+      if (payment !== 'paid' && payment !== 'completed') {
+        throw new BadRequestException('Booking payment must be confirmed before starting this session.');
+      }
+    }
+  }
 
   /** Guard invalid status transitions */
   private guardTransition(current: string, next: string) {
