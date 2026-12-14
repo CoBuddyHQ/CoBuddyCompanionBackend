@@ -1,4 +1,4 @@
-import { Controller, Get, UseGuards } from '@nestjs/common';
+import { Controller, Get, Query, UseGuards } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { DashboardService } from './dashboard.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
@@ -20,8 +20,9 @@ export class DashboardController {
 
   @Get('performance')
   @ApiOperation({ summary: 'Get companion performance insights' })
-  getPerformanceInsights(@CurrentCompanion() c: JwtPayload) {
-    return this.dashboardService.getPerformanceInsights(c.sub);
+  getPerformanceInsights(@CurrentCompanion() c: JwtPayload, @Query('period') period?: string) {
+    const normalizedPeriod: 'week' | 'month' = period === 'month' ? 'month' : 'week';
+    return this.dashboardService.getPerformanceInsights(c.sub, normalizedPeriod);
   }
 
   @Get('announcements')

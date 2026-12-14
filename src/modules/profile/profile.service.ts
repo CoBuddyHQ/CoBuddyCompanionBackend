@@ -566,10 +566,21 @@ export class ProfileService {
   async updatePhotos(companionId: string, dto: UpdatePhotosDto) {
     if (dto.galleryPhotos !== undefined) {
       await this.prisma.$transaction(async (tx) => {
-        if (dto.photoUrl !== undefined) {
+        const current = await tx.companion.findUnique({
+          where: { id: companionId },
+          select: { photoUrl: true },
+        });
+        const nextPrimaryPhoto =
+          dto.photoUrl !== undefined
+            ? dto.photoUrl
+            : (!current?.photoUrl && dto.galleryPhotos && dto.galleryPhotos.length > 0
+                ? dto.galleryPhotos[0]
+                : undefined);
+
+        if (nextPrimaryPhoto !== undefined) {
           await tx.companion.update({
             where: { id: companionId },
-            data: { photoUrl: dto.photoUrl },
+            data: { photoUrl: nextPrimaryPhoto },
           });
         }
         

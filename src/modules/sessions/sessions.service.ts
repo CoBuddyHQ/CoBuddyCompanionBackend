@@ -165,6 +165,66 @@ export class SessionsService {
     }
   }
 
+  private async reconcileStaleSession(session: any, targetStatus: 'cancelled' | 'completed', endedAt: Date, reason: string) {
+    if (!this.prisma?.session?.update) return false;
+    try {
+      await this.prisma.session.update({
+        where: { id: session.id },
+        data:
+          targetStatus === 'completed'
+            ? {
+                status: 'completed',
+                checkOutTime: session.checkOutTime ?? endedAt,
+                completedAt: session.completedAt ?? endedAt,
+              }
+            : {
+                status: 'cancelled',
+                cancelReason: session.cancelReason ?? reason,
+                cancelledBy: session.cancelledBy ?? 'system',
+              },
+      });
+      if (targetStatus === 'cancelled' && session.requestId && this.prisma?.bookingRequest?.updateMany) {
+        await this.prisma.bookingRequest.updateMany({
+          where: { id: session.requestId, status: { notIn: ['cancelled', 'declined', 'expired'] } },
+          data: { status: 'cancelled' },
+        });
+      }
+      if (session.requestId) {
+        const eventIso = endedAt.toISOString();
+        await this.notifyCustomerBackendOfSessionUpdate(session.requestId, {
+          status: targetStatus,
+          sessionId: session.id,
+          companionSessionId: session.id,
+          eventTimestamp: eventIso,
+          ...(targetStatus === 'completed' ? { actualEndTime: eventIso, endedAt: eventIso } : {}),
+          actorType: 'SYSTEM',
+          actorId: 'system-stale-reconcile',
+          endedByActorType: 'SYSTEM',
+          endedByActorId: 'system-stale-reconcile',
+          sourceEvent: targetStatus === 'completed' ? 'SYSTEM_AUTO_COMPLETED_OVERDUE' : 'SYSTEM_AUTO_CANCELLED_STALE',
+        }).catch(() => {});
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private isSessionPaid(session: any): boolean {
+    const p = String(session?.request?.paymentStatus ?? session?.paymentStatus ?? '').toLowerCase();
+    return p === 'paid' || p === 'completed';
+  }
+
+  private upcomingSortWeight(session: any): number {
+    const status = String(session?.status || '').toLowerCase();
+    const paid = this.isSessionPaid(session);
+    if (status === 'active' || status === 'extending') return 0;
+    if ((status === 'checked_in' || status === 'pre_arrival') && paid) return 1;
+    if (status === 'upcoming' && paid) return 2;
+    if (status === 'checked_in' || status === 'pre_arrival') return 3;
+    return 4;
+  }
+
   // ── GET /companion/sessions/upcoming ─────────────────────────────────────
   async getUpcoming(companionId: string) {
     const sessions = await this.prisma.session.findMany({
@@ -173,9 +233,72 @@ export class SessionsService {
         status: { in: ['upcoming', 'pre_arrival', 'checked_in', 'active', 'extending'] },
       },
       include: { request: { select: { paymentStatus: true, bookingRef: true } } },
-      orderBy: { scheduledStart: 'asc' },
+      orderBy: { createdAt: 'desc' },
     });
-    return sessions.map(s => this.toSessionResponse(s));
+
+    const nowMs = Date.now();
+    const STALE_ABANDONED_MS = 2 * 60 * 60 * 1000;
+    const activeUpcoming: any[] = [];
+
+    for (const s of sessions) {
+      const status = String(s?.status || '').toLowerCase();
+      const checkInOrCreatedMs = new Date(s?.checkInTime || s?.createdAt || 0).getTime();
+      const scheduledEndMs = new Date(s?.scheduledEnd || 0).getTime();
+      const startedMs = new Date(s?.checkInTime || s?.scheduledStart || s?.createdAt || 0).getTime();
+      const totalDurationMs = Math.max(15, Number(s?.durationMinutes || 60)) * 60_000;
+
+      if (status === 'checked_in' && Number.isFinite(checkInOrCreatedMs) && checkInOrCreatedMs > 0) {
+        if (nowMs - checkInOrCreatedMs > STALE_ABANDONED_MS) {
+          const reconciled = await this.reconcileStaleSession(
+            s,
+            'cancelled',
+            new Date(checkInOrCreatedMs + STALE_ABANDONED_MS),
+            'Stale unstarted check-in session expired',
+          );
+          if (reconciled) continue;
+        }
+      }
+
+      if ((status === 'upcoming' || status === 'pre_arrival') && Number.isFinite(scheduledEndMs) && scheduledEndMs > 0) {
+        if (nowMs - scheduledEndMs > STALE_ABANDONED_MS) {
+          const reconciled = await this.reconcileStaleSession(
+            s,
+            'cancelled',
+            new Date(scheduledEndMs + STALE_ABANDONED_MS),
+            'Scheduled session window expired',
+          );
+          if (reconciled) continue;
+        }
+      }
+
+      if ((status === 'active' || status === 'extending') && Number.isFinite(startedMs) && startedMs > 0) {
+        const expectedEndMs = startedMs + totalDurationMs;
+        if (nowMs - expectedEndMs > STALE_ABANDONED_MS) {
+          const reconciled = await this.reconcileStaleSession(
+            s,
+            'completed',
+            new Date(expectedEndMs),
+            'Overdue active session auto-completed',
+          );
+          if (reconciled) continue;
+        }
+      }
+
+      activeUpcoming.push(s);
+    }
+
+    activeUpcoming.sort((a, b) => {
+      const wDiff = this.upcomingSortWeight(a) - this.upcomingSortWeight(b);
+      if (wDiff !== 0) return wDiff;
+      const aPaid = this.isSessionPaid(a);
+      const bPaid = this.isSessionPaid(b);
+      if (aPaid !== bPaid) return aPaid ? -1 : 1;
+      const aStart = new Date(a?.scheduledStart || 0).getTime();
+      const bStart = new Date(b?.scheduledStart || 0).getTime();
+      return aStart - bStart;
+    });
+
+    return activeUpcoming.map((s) => this.toSessionResponse(s));
   }
 
   // ── GET /companion/sessions/history ──────────────────────────────────────
@@ -1079,8 +1202,49 @@ export class SessionsService {
     if (request) {
       const payment = String(request.paymentStatus || '').toLowerCase();
       if (payment !== 'paid' && payment !== 'completed') {
-        throw new BadRequestException('Booking payment must be confirmed before starting this session.');
+        const reconciled = await this.reconcileBookingPaymentFromCustomer(session?.requestId);
+        if (!reconciled) {
+          throw new BadRequestException('Booking payment must be confirmed before starting this session.');
+        }
       }
+    }
+  }
+
+  /** Reconcile stale local paymentStatus against the authoritative Customer Backend S2S endpoint */
+  private async reconcileBookingPaymentFromCustomer(requestId?: string | null): Promise<boolean> {
+    if (!requestId) return false;
+    const customerBackendUrl = process.env.CUSTOMER_API_URL?.trim().replace(/\/+$/, '');
+    const internalSecret = process.env.INTERNAL_SERVICE_SECRET?.trim();
+    if (!customerBackendUrl || !internalSecret || typeof fetch !== 'function') {
+      return false;
+    }
+    try {
+      const res = await fetch(
+        `${customerBackendUrl}/api/v1/internal/bookings/${encodeURIComponent(requestId)}/payment-status`,
+        {
+          headers: {
+            Accept: 'application/json',
+            'X-Internal-Service-Key': internalSecret,
+          },
+          signal: AbortSignal.timeout(5000),
+        },
+      );
+      if (!res.ok) return false;
+      const body: any = await res.json();
+      const data = body?.data ?? body;
+      const remotePayment = String(data?.paymentStatus || '').toLowerCase();
+      if (data?.found && (remotePayment === 'completed' || remotePayment === 'paid')) {
+        if (this.prisma?.bookingRequest?.update) {
+          await this.prisma.bookingRequest.update({
+            where: { id: requestId },
+            data: { paymentStatus: 'paid' },
+          }).catch(() => {});
+        }
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
     }
   }
 
