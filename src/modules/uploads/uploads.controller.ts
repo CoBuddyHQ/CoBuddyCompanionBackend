@@ -1,5 +1,5 @@
 import {
-  Controller, Post, Get, Res, Delete, Body, Param, UseGuards,
+  Controller, Post, Get, Res, Req, Delete, Body, Param, UseGuards,
   UseInterceptors, UploadedFile, HttpCode, HttpStatus,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
@@ -42,8 +42,9 @@ export class UploadsController {
   async uploadProfilePhoto(
     @CurrentCompanion() c: JwtPayload,
     @UploadedFile() file: Express.Multer.File,
+    @Req() req?: any,
   ) {
-    const result = await this.uploadsService.uploadFile(c.sub, file, 'profile_photo');
+    const result = await this.uploadsService.uploadFile(c.sub, file, 'profile_photo', req);
     const profileResponse = await this.profileService.updatePhoto(c.sub, { photoUrl: result.url });
     return { photoUrl: result.url, profile: profileResponse, onboardingStatus: (profileResponse as any).onboardingStatus, message: 'Profile photo updated successfully' };
   }
@@ -60,8 +61,9 @@ export class UploadsController {
   async uploadGalleryPhoto(
     @CurrentCompanion() c: JwtPayload,
     @UploadedFile() file: Express.Multer.File,
+    @Req() req?: any,
   ) {
-    const result = await this.uploadsService.uploadFile(c.sub, file, 'gallery');
+    const result = await this.uploadsService.uploadFile(c.sub, file, 'gallery', req);
     return this.uploadsService.addGalleryPhoto(c.sub, result.url);
   }
 
@@ -168,7 +170,7 @@ export class UploadsController {
   @ApiConsumes('multipart/form-data')
   @ApiOperation({ summary: 'Upload public chat photo attachment' })
   @ApiBody({ schema: { type: 'object', properties: { photo: { type: 'string', format: 'binary' } } } })
-  async uploadChatMedia(@CurrentCompanion() c: JwtPayload, @UploadedFile() file: Express.Multer.File) {
-    return this.uploadsService.uploadFile(c.sub, file, 'chat_media');
+  async uploadChatMedia(@CurrentCompanion() c: JwtPayload, @UploadedFile() file: Express.Multer.File, @Req() req?: any) {
+    return this.uploadsService.uploadFile(c.sub, file, 'chat_media', req);
   }
 }

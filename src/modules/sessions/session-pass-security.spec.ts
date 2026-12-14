@@ -105,6 +105,99 @@ describe('session pass ownership boundary', () => {
     }));
   });
 
+  it('reconciles stale pending local paymentStatus when Customer S2S confirms completed payment', async () => {
+    const origUrl = process.env.CUSTOMER_API_URL;
+    const origSecret = process.env.INTERNAL_SERVICE_SECRET;
+    const origFetch = global.fetch;
+    process.env.CUSTOMER_API_URL = 'http://customer.test';
+    process.env.INTERNAL_SERVICE_SECRET = 'secret-test';
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ success: true, data: { bookingId: 'req-reconcile', found: true, status: 'confirmed', paymentStatus: 'completed' } }),
+    }) as any;
+
+    try {
+      const sessionRow = {
+        id: 'session-reconcile',
+        requestId: 'req-reconcile',
+        companionId: 'owner',
+        status: 'checked_in',
+        category: 'coffee',
+        sessionPassCode: '7359',
+        customerInitials: 'Q.C.',
+        venueName: 'Cafe',
+        scheduledStart: new Date('2026-12-14T12:00:00.000Z'),
+        scheduledEnd: new Date('2026-12-14T14:00:00.000Z'),
+        createdAt: new Date('2026-12-14T10:00:00.000Z'),
+      };
+      const prisma = {
+        session: {
+          findFirst: jest.fn().mockResolvedValue(sessionRow),
+          update: jest.fn().mockResolvedValue({ ...sessionRow, status: 'active', checkInTime: new Date('2026-12-14T12:01:00.000Z') }),
+        },
+        bookingRequest: {
+          findUnique: jest.fn().mockResolvedValue({ paymentStatus: 'pending', status: 'accepted' }),
+          update: jest.fn().mockResolvedValue({ id: 'req-reconcile', paymentStatus: 'paid' }),
+        },
+        notification: { create: jest.fn().mockResolvedValue({ id: 'n1', createdAt: new Date() }) },
+      };
+      const notifications = { emitNotification: jest.fn() };
+      const bridge = { syncBookingStatus: jest.fn().mockResolvedValue(true) };
+      const service = new SessionsService(prisma as any, notifications as any, bridge as any);
+
+      const res = await service.verifyCustomer('owner', 'session-reconcile', '7359');
+      expect(res).toMatchObject({ sessionId: 'session-reconcile', status: 'active', verified: true });
+      expect(prisma.bookingRequest.update).toHaveBeenCalledWith({
+        where: { id: 'req-reconcile' },
+        data: { paymentStatus: 'paid' },
+      });
+    } finally {
+      process.env.CUSTOMER_API_URL = origUrl;
+      process.env.INTERNAL_SERVICE_SECRET = origSecret;
+      global.fetch = origFetch;
+    }
+  });
+
+  it('still rejects session verification when Customer S2S also reports pending payment', async () => {
+    const origUrl = process.env.CUSTOMER_API_URL;
+    const origSecret = process.env.INTERNAL_SERVICE_SECRET;
+    const origFetch = global.fetch;
+    process.env.CUSTOMER_API_URL = 'http://customer.test';
+    process.env.INTERNAL_SERVICE_SECRET = 'secret-test';
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ success: true, data: { bookingId: 'req-still-unpaid', found: true, status: 'accepted', paymentStatus: 'pending' } }),
+    }) as any;
+
+    try {
+      const prisma = {
+        session: {
+          findFirst: jest.fn().mockResolvedValue({
+            id: 'session-still-unpaid',
+            requestId: 'req-still-unpaid',
+            companionId: 'owner',
+            status: 'checked_in',
+            sessionPassCode: '7359',
+          }),
+          update: jest.fn(),
+        },
+        bookingRequest: {
+          findUnique: jest.fn().mockResolvedValue({ paymentStatus: 'pending', status: 'accepted' }),
+          update: jest.fn(),
+        },
+      };
+      const service = new SessionsService(prisma as any, {} as any, { syncBookingStatus: jest.fn() } as any);
+      await expect(service.verifyCustomer('owner', 'session-still-unpaid', '7359'))
+        .rejects.toThrow('Booking payment must be confirmed');
+      expect(prisma.bookingRequest.update).not.toHaveBeenCalled();
+      expect(prisma.session.update).not.toHaveBeenCalled();
+    } finally {
+      process.env.CUSTOMER_API_URL = origUrl;
+      process.env.INTERNAL_SERVICE_SECRET = origSecret;
+      global.fetch = origFetch;
+    }
+  });
+
 });
 
 describe('recent booking status reconciliation', () => {

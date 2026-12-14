@@ -12,6 +12,7 @@ import { v2 as cloudinary, UploadApiResponse } from 'cloudinary';
 export class UploadsService {
   private readonly logger = new Logger(UploadsService.name);
   private isCloudinaryConfigured = false;
+  private hasInvalidCloudinaryPlaceholder = false;
 
   constructor(
     private prisma: PrismaService,
@@ -22,6 +23,9 @@ export class UploadsService {
     const apiSecret = String(this.config.get('CLOUDINARY_API_SECRET') || '').trim();
     const isPlaceholder = (val: string) =>
       !val || /^(YOUR[_-]|REPLACE[_-]|PLACEHOLDER|<|changeme|example)/i.test(val);
+    if ((cloudName || apiKey || apiSecret) && (isPlaceholder(cloudName) || isPlaceholder(apiKey) || isPlaceholder(apiSecret))) {
+      this.hasInvalidCloudinaryPlaceholder = true;
+    }
     if (!isPlaceholder(cloudName) && !isPlaceholder(apiKey) && !isPlaceholder(apiSecret)) {
       cloudinary.config({
         cloud_name: cloudName,
@@ -37,10 +41,37 @@ export class UploadsService {
    * Handles file upload. In production: uploads to S3 or Cloudinary and returns CDN URL.
    * In development: saves to local /uploads directory and returns local URL.
    */
+  private resolveRequestOrigin(req?: any): string {
+    const configured = String(this.config.get('PUBLIC_MEDIA_BASE_URL') || '').trim().replace(/\/+$/, '');
+    if (configured && /^https?:\/\//i.test(configured)) {
+      return configured.includes('.azurewebsites.net')
+        ? configured.replace(/^http:\/\//i, 'https://')
+        : configured;
+    }
+    const forwardedHost = req?.headers?.['x-forwarded-host'];
+    const rawHost =
+      typeof forwardedHost === 'string' && forwardedHost.trim()
+        ? forwardedHost.split(',')[0].trim()
+        : req?.get?.('host') || '';
+    if (rawHost) {
+      const isLocalHost =
+        /^(localhost|127\.0\.0\.1|10\.0\.2\.2)(:\d+)?$/i.test(rawHost) ||
+        /^(\d{1,3}\.){3}\d{1,3}(:\d+)?$/.test(rawHost);
+      const protoHeader = req?.headers?.['x-forwarded-proto'];
+      const rawProto =
+        typeof protoHeader === 'string' && protoHeader.trim()
+          ? protoHeader.split(',')[0].trim().toLowerCase()
+          : (req?.protocol || 'https').toLowerCase();
+      return `${isLocalHost ? rawProto : 'https'}://${rawHost}`;
+    }
+    return this.config.get('NODE_ENV') !== 'production' ? 'http://10.0.2.2:4001' : '';
+  }
+
   async uploadFile(
     companionId: string,
     file: Express.Multer.File,
     category: 'profile_photo' | 'gallery' | 'chat_media' | 'kyc_identity' | 'kyc_selfie' | 'kyc_address' | 'kyc_police' | 'evidence',
+    req?: any,
   ): Promise<{ url: string; key: string; size: number; mimeType: string }> {
     if (!file) throw new BadRequestException('No file provided');
     const isPrivate = !['profile_photo', 'gallery', 'chat_media'].includes(category);
@@ -48,8 +79,17 @@ export class UploadsService {
     if (isPrivate && this.config.get('NODE_ENV') === 'production') {
       throw new ServiceUnavailableException('Private document storage is not configured');
     }
-    if (this.config.get('NODE_ENV') === 'production' && !this.isCloudinaryConfigured &&
-      !(this.config.get('AWS_ACCESS_KEY_ID') && this.config.get('AWS_SECRET_ACCESS_KEY'))) {
+    const hasAwsStorage = Boolean(
+      this.config.get('AWS_ACCESS_KEY_ID') && this.config.get('AWS_SECRET_ACCESS_KEY'),
+    );
+    const hasPublicMediaBase = /^https?:\/\//i.test(
+      String(this.config.get('PUBLIC_MEDIA_BASE_URL') || '').trim(),
+    );
+    if (
+      this.config.get('NODE_ENV') === 'production' &&
+      (this.hasInvalidCloudinaryPlaceholder ||
+        (!this.isCloudinaryConfigured && !hasAwsStorage && !hasPublicMediaBase))
+    ) {
       throw new ServiceUnavailableException('Persistent media storage is not configured');
     }
 
@@ -131,18 +171,10 @@ export class UploadsService {
         if (this.config.get('AWS_ACCESS_KEY_ID') && this.config.get('AWS_SECRET_ACCESS_KEY')) {
           url = await this.uploadToS3(file, fileKey);
         } else {
-          const rawBase =
-            this.config.get<string>('PUBLIC_MEDIA_BASE_URL') ||
-            (this.config.get('NODE_ENV') !== 'production' ? 'http://10.0.2.2:4001' : null);
-          if (!rawBase || !/^https?:\/\//.test(rawBase)) {
-            throw new ServiceUnavailableException('PUBLIC_MEDIA_BASE_URL is required for local public uploads');
-          }
-          const normalizedBase = rawBase.includes('.azurewebsites.net')
-            ? rawBase.replace(/^http:\/\//i, 'https://')
-            : rawBase;
           finalKey = `public/${fileKey}`;
           const relativeUrl = await this.saveLocally(file, finalKey);
-          url = `${normalizedBase.replace(/\/+$/, '')}${relativeUrl}`;
+          const origin = this.resolveRequestOrigin(req);
+          url = origin ? `${origin.replace(/\/+$/, '')}${relativeUrl}` : relativeUrl;
           storedLocal = true;
         }
       }
