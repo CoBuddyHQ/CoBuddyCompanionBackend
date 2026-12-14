@@ -170,6 +170,10 @@ export class EarningsService {
       throw new BadRequestException('Requested payout amount must be greater than zero.');
     }
 
+    // Check before clearing earnings, creating a record or reserving funds.
+    if (process.env.NODE_ENV === 'production') {
+      this.paymentsService.requirePayoutProvider();
+    }
     const bundle = await this.masterData?.getBundle?.().catch(() => null);
     const minPayout = Number(
       bundle?.systemConfig?.commission?.minimumPayoutThreshold ??
@@ -213,6 +217,9 @@ export class EarningsService {
       );
 
       const isProduction = process.env.NODE_ENV === 'production';
+      if (isProduction && !hasRazorpayX) {
+        throw new BadRequestException('A verified payout destination is required.');
+      }
       // In production (or when RazorpayX is configured), payouts enter 'requested' queue until settled by gateway/webhook.
       // Only mock development environments without a gateway auto-complete payouts unless AUTO_COMPLETE_PAYOUTS=false.
       const initialStatus =

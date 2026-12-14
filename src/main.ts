@@ -15,6 +15,7 @@ import { isValidRedisUrl, parseCorsOrigin } from './config/redis';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const compression = require('compression');
 import helmet from 'helmet';
+import { paymentProviderConfigured } from './config/payments';
 
 const logger = new Logger('Bootstrap');
 
@@ -22,7 +23,11 @@ const logger = new Logger('Bootstrap');
 // Keep these nonzero exit codes aligned with scripts/azure_startup.py.
 const startupExit = {
   missingEnvironment: 50,
-  invalidProductionConfig: 51,
+  testOtpEnabled: 54,
+  redisConfig: 55,
+  missingInternalSecret: 56,
+  missingAdminUrl: 57,
+  missingCustomerUrl: 58,
   placeholderSecret: 52,
   databaseProbe: 53,
 } as const;
@@ -44,28 +49,29 @@ function validateEnvironment(): void {
   }
 
   if (isProd) {
-    const invalidProductionConfig: string[] = [];
+    const invalidProductionConfig: Array<[number, string]> = [];
     if (process.env.OTP_TEST_BYPASS_ENABLED === 'true') {
-      invalidProductionConfig.push('OTP_TEST_BYPASS_ENABLED must be false');
+      invalidProductionConfig.push([startupExit.testOtpEnabled, 'OTP_TEST_BYPASS_ENABLED must be false']);
     }
     if (!isValidRedisUrl(process.env.REDIS_URL)) {
-      invalidProductionConfig.push('REDIS_URL must be a valid redis:// or rediss:// URL');
+      invalidProductionConfig.push([startupExit.redisConfig, 'REDIS_URL must be a valid redis:// or rediss:// URL']);
     }
     if (!process.env.INTERNAL_SERVICE_SECRET) {
-      invalidProductionConfig.push('INTERNAL_SERVICE_SECRET is required');
+      invalidProductionConfig.push([startupExit.missingInternalSecret, 'INTERNAL_SERVICE_SECRET is required']);
     }
     if (!process.env.ADMIN_API_URL) {
-      invalidProductionConfig.push('ADMIN_API_URL is required for live customer campaigns');
+      invalidProductionConfig.push([startupExit.missingAdminUrl, 'ADMIN_API_URL is required for live customer campaigns']);
     }
     if (!process.env.CUSTOMER_API_URL) {
-      invalidProductionConfig.push('CUSTOMER_API_URL is required for live customer messaging and sync');
+      invalidProductionConfig.push([startupExit.missingCustomerUrl, 'CUSTOMER_API_URL is required for live customer messaging and sync']);
     }
-    if (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET) {
-      invalidProductionConfig.push('RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET are required for production payout processing');
+    if (!paymentProviderConfigured(process.env.RAZORPAY_KEY_ID, process.env.RAZORPAY_KEY_SECRET,
+      process.env.RAZORPAY_WEBHOOK_SECRET)) {
+      logger.warn('Payment provider unavailable. Orders, webhooks and payouts will reject requests.');
     }
     if (invalidProductionConfig.length > 0) {
-      logger.error(`Startup blocked: Invalid production configuration: ${invalidProductionConfig.join(', ')}`);
-      process.exit(startupExit.invalidProductionConfig);
+      logger.error(`Startup blocked: Invalid production configuration: ${invalidProductionConfig.map(([, message]) => message).join(', ')}`);
+      process.exit(invalidProductionConfig[0][0]);
     }
 
     const insecure: string[] = [];

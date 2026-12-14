@@ -50,7 +50,8 @@ STAGES = {
     43: 'missing-baseline', 44: 'db-auth', 45: 'db-unreachable', 46: 'db-permission',
     47: 'schema-config', 48: 'migration-error',
     50: 'missing-environment', 51: 'invalid-production-config',
-    52: 'placeholder-secret', 53: 'database-probe',
+    52: 'placeholder-secret', 53: 'database-probe', 54: 'test-otp-enabled',
+    55: 'redis-config', 56: 'internal-service-config', 57: 'admin-url', 58: 'customer-url',
 }
 for code, label in {**STAGES, 0:'clean exit', 1:'process error', 126:'not executable',
                     127:'missing command', 137:'killed', 139:'segfault', 143:'terminated'}.items():
