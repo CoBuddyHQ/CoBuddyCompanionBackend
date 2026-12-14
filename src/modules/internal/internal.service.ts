@@ -889,9 +889,13 @@ export class InternalService {
       return { success: true, alreadyCompleted: true, session };
     }
 
+    if (!['active', 'extending'].includes(session.status)) {
+      throw new BadRequestException('Only a verified active session can be completed.');
+    }
+
     const confirmed = Number(session.estimatedTotal);
     const updated = await this.prisma.session.update({
-      where: { id: session.id },
+      where: { id: session.id, status: session.status },
       data: {
         status: 'completed',
         checkOutTime: new Date(),
@@ -968,7 +972,7 @@ export class InternalService {
     if (!session) {
       throw new NotFoundException(`Session for booking ${bookingId} not found`);
     }
-    if (!['checked_in', 'active', 'extending'].includes(session.status)) {
+    if (!['active', 'extending'].includes(session.status)) {
       throw new BadRequestException('Only an active session can be extended.');
     }
 
@@ -979,7 +983,7 @@ export class InternalService {
     const nextEnd = new Date(baseEnd.getTime() + extraMinutes * 60 * 1000);
 
     const updated = await this.prisma.session.update({
-      where: { id: session.id },
+      where: { id: session.id, status: session.status },
       data: {
         durationMinutes: currentDuration + extraMinutes,
         scheduledEnd: nextEnd,

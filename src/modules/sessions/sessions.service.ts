@@ -24,9 +24,9 @@ import {
 
 // ── Valid session status transition map ─────────────────────────────────────
 const VALID_TRANSITIONS: Record<string, string[]> = {
-  upcoming:    ['pre_arrival', 'cancelled', 'no_show', 'checked_in', 'active', 'completed'],
-  pre_arrival: ['checked_in', 'cancelled', 'no_show', 'active', 'completed'],
-  checked_in:  ['checked_in', 'active', 'cancelled', 'extending', 'completed'],
+  upcoming:    ['pre_arrival', 'cancelled', 'no_show', 'checked_in', 'active'],
+  pre_arrival: ['checked_in', 'cancelled', 'no_show', 'active'],
+  checked_in:  ['checked_in', 'active', 'cancelled'],
   active:      ['active', 'extending', 'completed', 'disputed', 'cancelled'],
   extending:   ['active', 'completed', 'disputed', 'cancelled'],
   completed:   ['completed'],
@@ -269,7 +269,7 @@ export class SessionsService {
     this.guardTransition(session.status, 'checked_in');
 
     const updated = await this.prisma.session.update({
-      where: { id: session.id },
+      where: { id: session.id, status: session.status },
       data: { status: 'checked_in', checkInTime: new Date() },
     });
     this.logger.log(`Companion ${companionId} checked in to session ${session.id}`);
@@ -314,7 +314,7 @@ export class SessionsService {
     const sessionStartTime = new Date();
 
     const updated = await this.prisma.session.update({
-      where: { id: session.id },
+      where: { id: session.id, status: session.status },
       data: {
         status: 'active',
         checkInTime: sessionStartTime,
@@ -377,7 +377,7 @@ export class SessionsService {
     const nextEnd = new Date(baseEnd.getTime() + extraMinutes * 60 * 1000);
 
     const updated = await this.prisma.session.update({
-      where: { id: session.id },
+      where: { id: session.id, status: session.status },
       data: {
         status: 'active',
         durationMinutes: currentDuration + extraMinutes,
@@ -413,13 +413,13 @@ export class SessionsService {
     if (session.status === 'completed') {
       return this.toSessionResponse(session);
     }
-    if (!['active', 'extending', 'checked_in'].includes(session.status)) {
+    if (!['active', 'extending'].includes(session.status)) {
       throw new BadRequestException('No active session');
     }
 
     const confirmed = Number(session.estimatedTotal);
     const updated = await this.prisma.session.update({
-      where: { id: session.id },
+      where: { id: session.id, status: session.status },
       data: {
         status: 'completed',
         checkOutTime: new Date(),
@@ -559,13 +559,13 @@ export class SessionsService {
       }
       return this.toSessionResponse(session);
     }
-    const validStatuses = ['upcoming', 'checked_in', 'active', 'extending'];
+    const validStatuses = ['active', 'extending'];
     if (!validStatuses.includes(session.status)) throw new BadRequestException('Session is not active');
 
     const confirmed = Number(session.estimatedTotal);
     const completedAt = new Date();
     const updated = await this.prisma.session.update({
-      where: { id: session.id },
+      where: { id: session.id, status: session.status },
       data: {
         status: 'completed',
         checkOutTime: completedAt,
