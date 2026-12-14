@@ -330,4 +330,13 @@ npm run test:cov
 # Run linter
 npm run lint
 ```
-* **Current Status**: **96 / 96 unit and contract tests passing (100%)**.
+* **Current Status**: Latest PR `#20` merged & deployed to Azure (`99cf799`). `npm run build` exits `0`, `tsc --noEmit` exits `0`, and `session-pass-security.spec.ts` passes (`21 / 21` tests including S2S payment reconciliation).
+
+---
+
+## 10. Current Azure Deployment & Recent Fixes (December 2026)
+
+* **Azure App Service**: `https://cobuddy-companion-api-avinash-huhdawdkgjhedsgy.indiasouthcentral-01.azurewebsites.net`
+* **Hosted OTP Security Behavior**: `docker-entrypoint.sh` unconditionally enforces `NODE_ENV=production` and `OTP_TEST_BYPASS_ENABLED=false` (and unsets `OTP_TEST_ALLOWED_PHONES`) when `WEBSITE_SITE_NAME` is set. Configure valid MSG91 credentials on Azure for live SMS/widget OTP; otherwise `/api/v1/auth/companion/otp/send` returns `503 SERVICE_UNAVAILABLE`.
+* **Authoritative Payment Reconciliation**: Before throwing `"Booking payment must be confirmed before starting this session."`, `SessionsService.assertBookingPaymentConfirmed` queries Customer Backend `GET /api/v1/internal/bookings/:id/payment-status` (authenticated with `X-Internal-Service-Key`). Paid/completed bookings reconcile locally to `'paid'` so Check-In proceeds cleanly; truly unpaid bookings remain blocked.
+* **Performance Insights Query**: `GET /api/v1/companion/dashboard/performance` now forwards `?period=week|month` to `DashboardService.getPerformanceInsights`. *(Note: `views`, `delta`, `avgResponseTime`, and `profileClickThrough` are still derived heuristically rather than from dedicated analytics tables.)*
