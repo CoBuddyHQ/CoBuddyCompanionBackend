@@ -5,6 +5,20 @@ import azure_startup as startup
 
 
 class StartupTests(unittest.TestCase):
+    def test_docker_runtime_port_matches_production_compose(self):
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[1]
+        dockerfile = (root / 'Dockerfile').read_text()
+        runner = dockerfile.split('FROM node:22-alpine AS runner', 1)[1]
+        compose = (root / 'docker-compose.prod.yml').read_text()
+
+        self.assertIn('ENV PORT=4001 NODE_ENV=production', runner)
+        self.assertIn('EXPOSE 4001', runner)
+        self.assertIn('PORT: 4001', compose)
+        self.assertIn('"4001:4001"', compose)
+        self.assertIn('localhost:4001/health', compose)
+
     def test_reports_only_known_labels(self):
         log = 'Starting container at port 4001\nsecret=value\nError: P3018\ncolumn already exists'
         self.assertEqual(startup.classify(log), ['container start', 'port 4001', 'P3018', 'schema conflict'])
