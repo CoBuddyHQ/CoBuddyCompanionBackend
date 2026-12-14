@@ -18,7 +18,9 @@ async function checkReadiness({
         cache: 'no-store',
       });
       const isJson = /^application\/json\b/i.test(res.headers.get('content-type') ?? '');
-      const details = res.ok && isJson ? await res.json() : null;
+      const response = res.status === 200 && isJson ? await res.json() : null;
+      // ResponseInterceptor wraps every successful GET, including /health/ready.
+      const details = response?.success === true ? response.data : null;
       const ready =
         details?.service === 'cobuddy-companion-backend' &&
         details?.status === 'ok' &&
