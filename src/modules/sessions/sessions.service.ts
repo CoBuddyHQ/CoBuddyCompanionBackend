@@ -235,7 +235,7 @@ export class SessionsService {
     return {
       sessionId: session.id,
       bookingRef: resolvePublicBookingRef(session.bookingRef ?? session.request?.bookingRef),
-      sessionPassCode: session.sessionPassCode,
+      sessionPassCode: null,
       status: session.status.toLowerCase(),
       venueName: session.venueName,
       venueArea: session.venueArea,
@@ -284,6 +284,13 @@ export class SessionsService {
   async verifyCustomer(companionId: string, sessionId: string, passCode: string) {
     const session = await this.findSessionOrThrow(companionId, sessionId);
 
+    const cleanInput = typeof passCode === 'string' ? passCode.trim() : '';
+    const cleanSessionPass = (session.sessionPassCode || '').trim();
+
+    if (!cleanSessionPass || cleanInput !== cleanSessionPass) {
+      throw new BadRequestException('Invalid session pass code');
+    }
+
     // Idempotent: If already active, re-sync safely with persisted timestamp and return
     if (session.status === 'active') {
       if (session.requestId) {
@@ -303,13 +310,6 @@ export class SessionsService {
     }
 
     this.guardTransition(session.status, 'active');
-
-    const cleanInput = typeof passCode === 'string' ? passCode.trim() : '';
-    const cleanSessionPass = (session.sessionPassCode || '').trim();
-
-    if (!cleanSessionPass || cleanInput !== cleanSessionPass) {
-      throw new BadRequestException('Invalid session pass code');
-    }
 
     const sessionStartTime = new Date();
 
@@ -348,46 +348,9 @@ export class SessionsService {
   }
 
   // ── POST /companion/sessions/:sessionId/verify-selfie ─────────────────────
-  async verifyBySelfie(companionId: string, sessionId: string, selfieUrl?: string) {
-    const session = await this.findSessionOrThrow(companionId, sessionId);
-
-    // Idempotent: If already active, return success without failing
-    if (session.status === 'active') {
-      if (session.requestId) {
-        await this.notifyCustomerBackendOfSessionUpdate(session.requestId, {
-          status: 'in_progress',
-          sessionId: session.id,
-        }).catch(() => this.logger.warn('Failed to sync session start to Customer Backend.'));
-      }
-      return { ...this.toSessionResponse(session), verified: true, method: 'selfie' };
-    }
-
-    this.guardTransition(session.status, 'active');
-
-    const updated = await this.prisma.session.update({
-      where: { id: session.id },
-      data: {
-        status: 'active',
-        checkInTime: session.checkInTime ?? new Date(),
-        notes: session.notes ? `${session.notes}\nVerified via venue selfie.` : 'Verified via venue selfie.',
-      },
-    });
-
-    if (session.requestId) {
-      const startedIso = (updated.checkInTime || new Date()).toISOString();
-      await this.notifyCustomerBackendOfSessionUpdate(session.requestId, {
-        status: 'in_progress',
-        sessionId: session.id,
-        companionSessionId: session.id,
-        startedAt: startedIso,
-        eventTimestamp: startedIso,
-        actorType: 'COMPANION',
-        actorId: companionId,
-        sourceEvent: 'COMPANION_STARTED_SESSION',
-      }).catch(() => this.logger.warn('Failed to sync session start to Customer Backend.'));
-    }
-
-    return { ...this.toSessionResponse(updated), verified: true, method: 'selfie' };
+  async verifyBySelfie(companionId: string, sessionId: string, _selfieUrl?: string) {
+    await this.findSessionOrThrow(companionId, sessionId);
+    throw new BadRequestException('Enter the customer session code to start the session.');
   }
 
   // ── POST /companion/sessions/:sessionId/extend/request ───────────────────
@@ -403,7 +366,7 @@ export class SessionsService {
     }
 
     const session = await this.findSessionOrThrow(companionId, sessionId);
-    if (!['checked_in', 'active', 'extending'].includes(session.status)) {
+    if (!['active', 'extending'].includes(session.status)) {
       throw new BadRequestException('Only an active session can be extended.');
     }
 
@@ -1249,7 +1212,7 @@ export class SessionsService {
       cancelReason: session.cancelReason ?? null,
       cancelledBy: session.cancelledBy ?? null,
       noShowAt: session.noShowAt?.toISOString() ?? null,
-      sessionPassCode: session.sessionPassCode ?? null,
+      sessionPassCode: null,
       safetyTimerActive: session.safetyTimerActive,
       notes: session.notes ?? null,
       createdAt: session.createdAt.toISOString(),
