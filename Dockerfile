@@ -34,7 +34,9 @@ RUN apk add --no-cache openssl libc6-compat dos2unix
 
 WORKDIR /app
 
-ENV PORT=80
+# Match the App Service container target and the production Compose probe.
+# Explicit PORT overrides are still read in main.ts.
+ENV PORT=4001 NODE_ENV=production
 
 # Production-only dependencies
 COPY package.json package-lock.json ./
@@ -50,6 +52,6 @@ COPY prisma.config.ts ./
 COPY docker-entrypoint.sh ./
 RUN dos2unix docker-entrypoint.sh && chmod +x docker-entrypoint.sh
 
-EXPOSE 80
+EXPOSE 4001
 
 CMD ["sh", "docker-entrypoint.sh"]

@@ -23,3 +23,30 @@ class StartupTests(unittest.TestCase):
             self.assertEqual(startup.read('', 'fixture'), b'')
             client.return_value.request.assert_called_once_with(
                 'GET', '/api/vfs/LogFiles/', headers={'Authorization': 'fixture'})
+
+    def test_platform_exit_codes_and_startup_delay(self):
+        self.assertEqual(startup.classify(
+            'Container has finished running with exit code: 41. Site startup probe failed after 4.3 seconds.'),
+            ['container exited', 'previous-migration-failed', 'startup probe failed', 'early startup failure'])
+        self.assertNotIn('process error', startup.classify('exit code: 127'))
+
+    def test_azure_uses_reviewed_migrations_and_stops_on_failure(self):
+        import pathlib
+        import subprocess
+        import tempfile
+        root = pathlib.Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            base = pathlib.Path(directory)
+            cli = base / 'node_modules/.bin/prisma'
+            generated = base / 'node_modules/.prisma/client/index.js'
+            for item in [cli, generated]:
+                item.parent.mkdir(parents=True)
+            generated.touch()
+            cli.write_text('#!/bin/sh\n[ "$*" = "migrate deploy" ] || exit 2\necho private-fixture P3009 >&2\nexit 1\n')
+            cli.chmod(0o700)
+            result = subprocess.run(['sh', root / 'docker-entrypoint.sh'], cwd=base,
+                                    env={'WEBSITE_SITE_NAME': 'fixture', 'NODE_ENV': 'development'},
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 41)
+            self.assertNotIn('private-fixture', result.stdout + result.stderr)
+            self.assertNotIn('starting-api', result.stdout)
