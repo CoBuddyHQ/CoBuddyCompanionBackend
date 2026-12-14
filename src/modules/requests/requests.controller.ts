@@ -70,8 +70,15 @@ export class RequestsController {
   @Post(':requestId/accept')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Accept booking request — creates session' })
-  acceptRequest(@CurrentCompanion() c: JwtPayload, @Param('requestId') requestId: string) {
-    return this.requestsService.acceptRequest(c.sub, requestId);
+  async acceptRequest(@CurrentCompanion() c: JwtPayload, @Param('requestId') requestId: string) {
+    const result = await this.requestsService.acceptRequest(c.sub, requestId);
+    return {
+      request: result.request,
+      session: { id: result.session.id, sessionId: result.session.sessionId, bookingRef: result.session.bookingRef },
+      sessionId: result.sessionId,
+      bookingRef: result.bookingRef,
+      message: result.message,
+    };
   }
 
   /** POST /companion/requests/:requestId/decline — Endpoints.REQUESTS.DECLINE */

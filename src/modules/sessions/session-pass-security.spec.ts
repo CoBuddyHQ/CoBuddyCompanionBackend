@@ -13,6 +13,31 @@ describe('session pass ownership boundary', () => {
       expect(prisma.session.update).not.toHaveBeenCalled();
     },
   );
+
+  it.each(['checked_in', 'active'])('requires the customer code in %s', async status => {
+    const prisma = { session: {
+      findFirst: jest.fn().mockResolvedValue({ id: 'session', companionId: 'owner', status, sessionPassCode: '7359' }),
+      update: jest.fn(),
+    } };
+    const service = new SessionsService(prisma as any, {} as any);
+    await expect(service.verifyCustomer('owner', 'session', '')).rejects.toThrow('Invalid session pass code');
+    expect(prisma.session.update).not.toHaveBeenCalled();
+  });
+
+  it('keeps arrival verification from changing session state or returning the customer code', async () => {
+    const prisma = { session: {
+      findFirst: jest.fn().mockResolvedValue({
+        id: 'session', companionId: 'owner', status: 'checked_in', sessionPassCode: '7359',
+        scheduledStart: new Date(), category: 'coffee',
+      }),
+      update: jest.fn(),
+    } };
+    const service = new SessionsService(prisma as any, {} as any);
+    await expect(service.verifyBySelfie('owner', 'session')).rejects.toThrow('Enter the customer session code');
+    await expect(service.getSessionPass('owner', 'session')).resolves.toMatchObject({ sessionPassCode: null });
+    expect(prisma.session.update).not.toHaveBeenCalled();
+  });
+
 });
 
 describe('recent booking status reconciliation', () => {

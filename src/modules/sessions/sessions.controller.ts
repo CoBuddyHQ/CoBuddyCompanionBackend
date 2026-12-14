@@ -186,7 +186,7 @@ export class SessionsController {
   /** POST /companion/sessions/:sessionId/verify-selfie — Endpoints.SESSIONS.VERIFY_SELFIE */
   @Post(':sessionId/verify-selfie')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Verify via venue selfie (fallback) — activates session' })
+  @ApiOperation({ summary: 'Legacy selfie endpoint does not activate sessions' })
   verifyBySelfie(
     @CurrentCompanion() c: JwtPayload,
     @Param('sessionId') sessionId: string,
