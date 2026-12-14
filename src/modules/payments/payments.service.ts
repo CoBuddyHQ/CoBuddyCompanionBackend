@@ -39,10 +39,12 @@ import {
   BadRequestException,
   InternalServerErrorException,
   ForbiddenException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createHmac, timingSafeEqual } from 'crypto';
 import axios from 'axios';
+import { paymentProviderConfigured } from '../../config/payments';
 import { PrismaService } from '../../prisma/prisma.service';
 
 function safeCompare(a: string, b: string): boolean {
@@ -71,8 +73,15 @@ export class PaymentsService {
   }
 
   private requirePaymentSecrets() {
-    if (!this.keyId || !this.keySecret || !this.webhookSecret) {
-      throw new BadRequestException('Payment provider is not configured.');
+    if (!paymentProviderConfigured(this.keyId, this.keySecret, this.webhookSecret)) {
+      throw new ServiceUnavailableException('Payment provider is not configured.');
+    }
+  }
+
+  requirePayoutProvider() {
+    this.requirePaymentSecrets();
+    if (!this.config.get<string>('RAZORPAY_ACCOUNT_NUMBER')?.trim()) {
+      throw new ServiceUnavailableException('Payout provider is not configured.');
     }
   }
 
@@ -93,6 +102,7 @@ export class PaymentsService {
     companionId: string;
     notes?: Record<string, string>;
   }) {
+    this.requirePaymentSecrets();
     // ── SECURITY FIX: Validate amount server-side — never trust client-supplied amount ──
     // Fetch the authoritative booking amount from DB to prevent fraud via client-side tampering.
     const bookingRequest = await this.prisma.bookingRequest.findUnique({
@@ -357,6 +367,7 @@ export class PaymentsService {
     status: string;
     utr:    string | null;
   }> {
+    this.requirePayoutProvider();
     try {
       // Step 1: Create / retrieve Fund Account for this companion
       const fundAccountId = await this.getOrCreateFundAccount(params);

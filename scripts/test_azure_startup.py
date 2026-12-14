@@ -50,3 +50,35 @@ class StartupTests(unittest.TestCase):
             self.assertEqual(result.returncode, 41)
             self.assertNotIn('private-fixture', result.stdout + result.stderr)
             self.assertNotIn('starting-api', result.stdout)
+
+    def test_hosted_service_disables_qa_and_preserves_explicit_origins(self):
+        import pathlib
+        import subprocess
+        import tempfile
+        root = pathlib.Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            base = pathlib.Path(directory)
+            cli = base / 'node_modules/.bin/prisma'
+            generated = base / 'node_modules/.prisma/client/index.js'
+            for item in [cli, generated]:
+                item.parent.mkdir(parents=True)
+            generated.touch()
+            cli.write_text('#!/bin/sh\n[ "$*" = "migrate deploy" ]\n')
+            cli.chmod(0o700)
+            node = base / 'node'
+            node.write_text("""#!/bin/sh
+set -e
+[ "$NODE_ENV" = production ]
+[ "$OTP_TEST_BYPASS_ENABLED" = false ]
+[ -z "$OTP_TEST_ALLOWED_PHONES" ]
+[ "$ADMIN_API_URL" = https://admin.example.test ]
+[ "$CUSTOMER_API_URL" = https://cobuddy-customer-api-avinash-gshhhhfbdrf2dab4.indiasouthcentral-01.azurewebsites.net ]
+""")
+            node.chmod(0o700)
+            result = subprocess.run(['/bin/sh', root / 'docker-entrypoint.sh'], cwd=base,
+                                    env={'WEBSITE_SITE_NAME': 'cobuddy-companion-api-avinash',
+                                         'OTP_TEST_BYPASS_ENABLED': 'true', 'OTP_TEST_ALLOWED_PHONES': 'fixture',
+                                         'ADMIN_API_URL': 'https://admin.example.test',
+                                         'PATH': str(base) + ':/usr/bin:/bin'},
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0)

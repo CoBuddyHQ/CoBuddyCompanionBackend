@@ -21,6 +21,16 @@ echo ""
 if [ "$NODE_ENV" = "production" ] || [ -n "${WEBSITE_SITE_NAME:-}" ]; then
   # A hosted deployment must never use the development schema synchronizer.
   export NODE_ENV=production
+  # Always disable the test-only login path on the hosted service. Default only
+  # this production site to the two known, public CoBuddy HTTPS origins.
+  if [ -n "${WEBSITE_SITE_NAME:-}" ]; then
+    export OTP_TEST_BYPASS_ENABLED=false
+    unset OTP_TEST_ALLOWED_PHONES
+  fi
+  if [ "${WEBSITE_SITE_NAME:-}" = "cobuddy-companion-api-avinash" ]; then
+    export ADMIN_API_URL="${ADMIN_API_URL:-https://cobuddy-admin-api-avinash-dsa3bqfpeggfe8d0.indiasouthcentral-01.azurewebsites.net}"
+    export CUSTOMER_API_URL="${CUSTOMER_API_URL:-https://cobuddy-customer-api-avinash-gshhhhfbdrf2dab4.indiasouthcentral-01.azurewebsites.net}"
+  fi
   stage checking-runtime
   if [ ! -x node_modules/.bin/prisma ] || [ ! -f node_modules/.prisma/client/index.js ]; then
     echo "ERROR: Prisma CLI or generated client missing from the runtime image." >&2
