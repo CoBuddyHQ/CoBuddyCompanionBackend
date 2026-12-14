@@ -18,6 +18,15 @@ import helmet from 'helmet';
 
 const logger = new Logger('Bootstrap');
 
+// App Service can report the exit status without retaining application stdout.
+// Keep these nonzero exit codes aligned with scripts/azure_startup.py.
+const startupExit = {
+  missingEnvironment: 50,
+  invalidProductionConfig: 51,
+  placeholderSecret: 52,
+  databaseProbe: 53,
+} as const;
+
 function validateEnvironment(): void {
   const isProd = process.env.NODE_ENV === 'production';
   const missing: string[] = [];
@@ -31,7 +40,7 @@ function validateEnvironment(): void {
 
   if (missing.length > 0) {
     logger.error(`❌ Startup blocked: Missing required environment variable(s): ${missing.join(', ')}`);
-    process.exit(1);
+    process.exit(startupExit.missingEnvironment);
   }
 
   if (isProd) {
@@ -56,7 +65,7 @@ function validateEnvironment(): void {
     }
     if (invalidProductionConfig.length > 0) {
       logger.error(`Startup blocked: Invalid production configuration: ${invalidProductionConfig.join(', ')}`);
-      process.exit(1);
+      process.exit(startupExit.invalidProductionConfig);
     }
 
     const insecure: string[] = [];
@@ -73,7 +82,7 @@ function validateEnvironment(): void {
       logger.error(
         `❌ Startup blocked: Insecure placeholder secret(s) detected in production: ${insecure.join(', ')}. Please configure strong secrets.`,
       );
-      process.exit(1);
+      process.exit(startupExit.placeholderSecret);
     }
   }
 }
@@ -205,7 +214,7 @@ async function bootstrap() {
     logger.log('✅ Database connection verified');
   } catch {
     logger.error('❌ Database connection failed at startup — aborting.');
-    process.exit(1);
+    process.exit(startupExit.databaseProbe);
   }
 
   // ── START ──────────────────────────────────────────────────────────────────

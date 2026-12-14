@@ -43,6 +43,29 @@ for port in ('80','8080','4001'):
     SIGNALS['port ' + port] = rf'(?:port[ :=]+|listening on :|localhost:){port}\b'
 
 
+# Keep this mapping in sync with docker-entrypoint.sh. Codes 1, 126, 127 and
+# 137 are generic process / platform exits rather than migration stage codes.
+STAGES = {
+    40: 'missing-runtime', 41: 'previous-migration-failed', 42: 'migration-failed',
+    43: 'missing-baseline', 44: 'db-auth', 45: 'db-unreachable', 46: 'db-permission',
+    47: 'schema-config', 48: 'migration-error',
+    50: 'missing-environment', 51: 'invalid-production-config',
+    52: 'placeholder-secret', 53: 'database-probe',
+}
+for code, label in {**STAGES, 0:'clean exit', 1:'process error', 126:'not executable',
+                    127:'missing command', 137:'killed', 139:'segfault', 143:'terminated'}.items():
+    SIGNALS[label] = rf'exit code[: =]+{code}\b'
+SIGNALS.update({
+    'site stopped': r'site.*stopped',
+    'image pull started': r'pulling image',
+    'image pull issue': r'registry error|failed to download|imagepull|invalid reference format',
+    'start failed': r'container failed to start|container start.*failed|containerstartupfailure',
+    'container terminated': r'container.*terminated',
+    'early startup failure': r'startup probe failed after [0-9](?:\.\d+)? seconds',
+    'startup timed out': r'startup probe failed after [1-9]\d{2}(?:\.\d+)? seconds',
+})
+
+
 def classify(log):
     # Only static, reviewed labels may reach Actions output. Show them in
     # last-seen order, so earlier failures can be distinguished from recovery.
@@ -78,6 +101,11 @@ def main():
     token = (profile.attrib['userName'] + ':' + profile.attrib['userPWD']).encode()
     auth = 'Basic ' + base64.b64encode(token).decode('ascii')
     files = json.loads(read('', auth) or b'[]')
+    if any(f.get('name') == 'companion-startup.log' for f in files):
+        phase = read('companion-startup.log', auth).decode(errors='ignore').strip()
+        for known in [*STAGES.values(), 'checking-runtime', 'migrating', 'starting-api']:
+            if phase == known:
+                print('Last recorded startup stage:', known)
     logs = sorted((f for f in files if re.fullmatch(r'[a-zA-Z0-9_.-]+_docker\.log', f['name'])
                    and 'scm' not in f['name'].lower() and f.get('size', 0) > 0),
                   key=lambda f: f['mtime'], reverse=True)
@@ -86,7 +114,8 @@ def main():
     for entry in logs[:4]:
         kind = 'application' if '_default_' in entry['name'] else 'platform'
         data = read(entry['name'], auth, entry['size'] > LIMIT)
-        print('Azure startup', kind, classify(data.decode(errors='ignore')) or 'no known markers')
+        log = data.decode(errors='ignore')
+        print('Azure startup', kind, classify(log[-24000:]) or 'no known markers')
 
 
 if __name__ == '__main__':
