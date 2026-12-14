@@ -38,6 +38,73 @@ describe('session pass ownership boundary', () => {
     expect(prisma.session.update).not.toHaveBeenCalled();
   });
 
+  it('rejects session check-in and code verification for unpaid bookings even with the right code', async () => {
+    const prisma = {
+      session: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'session-unpaid',
+          requestId: 'req-unpaid',
+          companionId: 'owner',
+          status: 'upcoming',
+          sessionPassCode: '7359',
+        }),
+        update: jest.fn(),
+      },
+      bookingRequest: {
+        findUnique: jest.fn().mockResolvedValue({ paymentStatus: 'pending', status: 'accepted' }),
+      },
+    };
+    const bridge = { syncBookingStatus: jest.fn() };
+    const service = new SessionsService(prisma as any, {} as any, bridge as any);
+
+    await expect(service.checkIn('owner', 'session-unpaid'))
+      .rejects.toThrow('Booking payment must be confirmed');
+    await expect(service.verifyCustomer('owner', 'session-unpaid', '7359'))
+      .rejects.toThrow('Booking payment must be confirmed');
+    expect(prisma.session.update).not.toHaveBeenCalled();
+    expect(bridge.syncBookingStatus).not.toHaveBeenCalled();
+  });
+
+  it('activates and syncs in_progress to Customer Backend only when booking payment and pass code both match', async () => {
+    const sessionRow = {
+      id: 'session-paid',
+      requestId: 'req-paid',
+      companionId: 'owner',
+      status: 'checked_in',
+      category: 'coffee',
+      sessionPassCode: '7359',
+      customerInitials: 'Q.C.',
+      venueName: 'Cafe',
+      scheduledStart: new Date('2026-12-14T12:00:00.000Z'),
+      scheduledEnd: new Date('2026-12-14T14:00:00.000Z'),
+      createdAt: new Date('2026-12-14T10:00:00.000Z'),
+    };
+    const prisma = {
+      session: {
+        findFirst: jest.fn().mockResolvedValue(sessionRow),
+        update: jest.fn().mockResolvedValue({ ...sessionRow, status: 'active', checkInTime: new Date('2026-12-14T12:01:00.000Z') }),
+      },
+      bookingRequest: {
+        findUnique: jest.fn().mockResolvedValue({ paymentStatus: 'paid', status: 'confirmed' }),
+      },
+      notification: { create: jest.fn().mockResolvedValue({ id: 'n1', createdAt: new Date() }) },
+    };
+    const notifications = { emitNotification: jest.fn() };
+    const bridge = { syncBookingStatus: jest.fn().mockResolvedValue(true) };
+    const service = new SessionsService(prisma as any, notifications as any, bridge as any);
+
+    const res = await service.verifyCustomer('owner', 'session-paid', '7359');
+    expect(res).toMatchObject({ sessionId: 'session-paid', status: 'active', verified: true });
+    expect(prisma.session.update).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ status: 'active' }),
+    }));
+    expect(bridge.syncBookingStatus).toHaveBeenCalledWith(expect.objectContaining({
+      customerBookingId: 'req-paid',
+      sessionId: 'session-paid',
+      status: 'in_progress',
+    }));
+  });
+
 });
 
 describe('recent booking status reconciliation', () => {

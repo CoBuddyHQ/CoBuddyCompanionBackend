@@ -41,8 +41,12 @@ export class HttpExceptionFilter implements ExceptionFilter {
       }
       error = this.statusToError(status);
       if (status >= 500) {
-        message = 'Internal server error';
-        error = 'INTERNAL_SERVER_ERROR';
+        if (status === HttpStatus.SERVICE_UNAVAILABLE && message && message !== 'Internal server error') {
+          error = 'SERVICE_UNAVAILABLE';
+        } else {
+          message = 'Internal server error';
+          error = 'INTERNAL_SERVER_ERROR';
+        }
         // Provider and database exception messages/stacks can contain secrets or PII.
         this.logger.error(`[Server Error ${status}] Unexpected server exception.`);
       }
@@ -77,6 +81,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
       422: 'UNPROCESSABLE_ENTITY',
       429: 'TOO_MANY_REQUESTS',
       500: 'INTERNAL_SERVER_ERROR',
+      503: 'SERVICE_UNAVAILABLE',
     };
     return map[status] ?? 'UNKNOWN_ERROR';
   }
