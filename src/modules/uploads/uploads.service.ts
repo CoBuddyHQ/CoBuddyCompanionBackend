@@ -82,13 +82,11 @@ export class UploadsService {
     const hasAwsStorage = Boolean(
       this.config.get('AWS_ACCESS_KEY_ID') && this.config.get('AWS_SECRET_ACCESS_KEY'),
     );
-    const hasPublicMediaBase = /^https?:\/\//i.test(
-      String(this.config.get('PUBLIC_MEDIA_BASE_URL') || '').trim(),
-    );
+    const resolvedOrigin = this.resolveRequestOrigin(req);
     if (
       this.config.get('NODE_ENV') === 'production' &&
       (this.hasInvalidCloudinaryPlaceholder ||
-        (!this.isCloudinaryConfigured && !hasAwsStorage && !hasPublicMediaBase))
+        (!this.isCloudinaryConfigured && !hasAwsStorage && !resolvedOrigin))
     ) {
       throw new ServiceUnavailableException('Persistent media storage is not configured');
     }
@@ -180,9 +178,14 @@ export class UploadsService {
           url = await this.uploadToS3(file, fileKey);
         } else {
           finalKey = `public/${fileKey}`;
-          const relativeUrl = await this.saveLocally(file, finalKey);
-          const origin = this.resolveRequestOrigin(req);
-          url = origin ? `${origin.replace(/\/+$/, '')}${relativeUrl}` : relativeUrl;
+          let relativeUrl = `/uploads/${finalKey}`;
+          try {
+            relativeUrl = await this.saveLocally(file, finalKey);
+          } catch (diskErr: any) {
+            // Ephemeral container disk may be unavailable; PostgreSQL BYTEA below still persists public media.
+            this.logger.warn(`Disk write failed for public upload (${finalKey}); relying on DB persistence: ${diskErr?.message || diskErr}`);
+          }
+          url = resolvedOrigin ? `${resolvedOrigin.replace(/\/+$/, '')}${relativeUrl}` : relativeUrl;
           storedLocal = true;
         }
       }
@@ -200,7 +203,7 @@ export class UploadsService {
         mimeType: normalizedMime,
         size: file.size,
         ...(storedLocal && file?.buffer
-          ? { data: new Uint8Array(file.buffer.buffer, file.buffer.byteOffset, file.buffer.byteLength) as any }
+          ? { data: Uint8Array.from(file.buffer) as any }
           : {}),
       },
     });
@@ -340,7 +343,14 @@ export class UploadsService {
       .catch(() => null);
 
     if (!meta) return false;
-    const etag = `W/"${meta.id}-${meta.size}-${meta.createdAt.getTime()}"`;
+    const createdAtMs =
+      meta.createdAt instanceof Date
+        ? meta.createdAt.getTime()
+        : meta.createdAt
+          ? new Date(meta.createdAt as any).getTime()
+          : 0;
+    const safeCreatedAtMs = Number.isFinite(createdAtMs) ? createdAtMs : 0;
+    const etag = `W/"${meta.id}-${meta.size}-${safeCreatedAtMs}"`;
     res.setHeader('ETag', etag);
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');

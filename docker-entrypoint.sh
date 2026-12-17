@@ -30,6 +30,7 @@ if [ "$NODE_ENV" = "production" ] || [ -n "${WEBSITE_SITE_NAME:-}" ]; then
   if [ "${WEBSITE_SITE_NAME:-}" = "cobuddy-companion-api-avinash" ]; then
     export ADMIN_API_URL="${ADMIN_API_URL:-https://cobuddy-admin-api-avinash-dsa3bqfpeggfe8d0.indiasouthcentral-01.azurewebsites.net}"
     export CUSTOMER_API_URL="${CUSTOMER_API_URL:-https://cobuddy-customer-api-avinash-gshhhhfbdrf2dab4.indiasouthcentral-01.azurewebsites.net}"
+    export PUBLIC_MEDIA_BASE_URL="${PUBLIC_MEDIA_BASE_URL:-https://cobuddy-companion-api-avinash-huhdawdkgjhedsgy.indiasouthcentral-01.azurewebsites.net}"
   fi
   stage checking-runtime
   if [ ! -x node_modules/.bin/prisma ] || [ ! -f node_modules/.prisma/client/index.js ]; then
