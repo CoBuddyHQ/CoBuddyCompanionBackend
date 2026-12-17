@@ -4,7 +4,10 @@ describe('private upload boundary', () => {
     const prisma = { uploadedFile: { findFirst: jest.fn().mockResolvedValue(null) } };
     const service = new UploadsService(prisma as any, { get: () => undefined } as any);
     await expect(service.streamPrivateFile('other', 'file', {} as any)).rejects.toThrow('Document not found');
-    expect(prisma.uploadedFile.findFirst).toHaveBeenCalledWith({ where: { id: 'file', companionId: 'other' } });
+    expect(prisma.uploadedFile.findFirst).toHaveBeenCalledWith({
+      where: { id: 'file', companionId: 'other' },
+      select: { id: true, key: true, mimeType: true },
+    });
   });
   it('blocks production private uploads until protected storage is implemented', async () => {
     const service = new UploadsService({} as any, { get: (name: string) => name === 'NODE_ENV' ? 'production' : undefined } as any);

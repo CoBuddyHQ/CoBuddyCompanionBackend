@@ -14,6 +14,15 @@ export interface OnboardingStatus {
   draftStatus: string;
   verificationStatus: string;
   applicationStatus: string;
+  idVerified: boolean;
+  aadhaarKycDone: boolean;
+  liveSelfieSaved: boolean;
+  selfieSubmitted: boolean;
+  livenessSubmitted: boolean;
+  kycApproved: boolean;
+  kycStatusLabel: string;
+  photoMatchStatus: 'not_ready' | 'manual_review' | 'matched' | 'retake_required';
+  pendingReviewReason: string | null;
   lastUpdated: string;
   hasStarted: boolean;   // true when completedModules.length > 0
   termsAccepted: boolean;
@@ -124,8 +133,8 @@ export class ProgressEngineService {
     // 14. Government ID (Aadhaar / Passport / etc.)
     checkModule('government_id', !!(kyc.identityDocumentUrl || kyc.identitySubmittedAt));
 
-    // 15. Selfie & liveness
-    checkModule('selfie', !!((kyc.selfieImageUrl || kyc.selfieSubmittedAt) && kyc.selfieVideoUrl));
+    // 15. Selfie & liveness (single live private selfie — never forces a second video capture)
+    checkModule('selfie', !!(kyc.selfieImageUrl || kyc.selfieSubmittedAt));
 
     // 16. Residential address
     checkModule('address', !!(kyc.addressDocumentUrl || kyc.addressSubmittedAt || (kyc.addressLine1 && kyc.addressCity)));
@@ -151,8 +160,9 @@ export class ProgressEngineService {
     const resumeModuleDef = this.MODULES.find(m => m.id === firstPendingId) || { route: 'CPN_048_ApplicationReviewInfo' };
 
     let resumeRoute = resumeModuleDef.route;
-    if (firstPendingId === 'government_id' && kyc.identityDocumentType && !kyc.identityDocumentUrl) {
-      resumeRoute = 'CPN_037_GovernmentIDUpload';
+    // Aadhaar OTP flow never forces a separate document photo upload (CPN_037) just because identityDocumentUrl is empty.
+    if (firstPendingId === 'government_id') {
+      resumeRoute = 'CPN_036_GovernmentIDType';
     } else if (firstPendingId === 'selfie' && (kyc.selfieImageUrl || kyc.selfieSubmittedAt) && !kyc.selfieVideoUrl) {
       resumeRoute = 'CPN_039_LivenessDetection';
     } else if (firstPendingId === 'bank' && kyc.maskedBankAccount && !kyc.bankVerified) {
@@ -164,7 +174,50 @@ export class ProgressEngineService {
     const nextStep = (currIdx >= 0 && currIdx < this.MODULES.length - 1) ? this.MODULES[currIdx + 1].id : 'done';
 
     const actualProfileStatus = companion?.profileStatus || 'draft';
-    const isSubmitted = actualProfileStatus === 'submitted' || actualProfileStatus === 'under_review' || actualProfileStatus === 'published';
+    const verificationStatus = companion?.verificationStatus || 'not_started';
+    const kycApproved =
+      verificationStatus === 'approved' ||
+      actualProfileStatus === 'published' ||
+      actualProfileStatus === 'approved';
+    const isSubmitted =
+      actualProfileStatus === 'submitted' ||
+      actualProfileStatus === 'under_review' ||
+      actualProfileStatus === 'published' ||
+      actualProfileStatus === 'approved';
+    const aadhaarKycDone = Boolean(kyc.identitySubmittedAt);
+    const idVerified = aadhaarKycDone;
+    const selfieSubmitted = Boolean(kyc.selfieImageUrl || kyc.selfieSubmittedAt);
+    const liveSelfieSaved = selfieSubmitted;
+    const livenessSubmitted = Boolean(kyc.selfieVideoUrl);
+    const hasPublicPhotos = Boolean(companion?.photoUrl || (companion?.galleryPhotos && companion.galleryPhotos.length > 0));
+    const photoMatchStatus: 'not_ready' | 'manual_review' | 'matched' | 'retake_required' =
+      !liveSelfieSaved || !hasPublicPhotos
+        ? 'not_ready'
+        : kycApproved
+          ? 'matched'
+          : 'manual_review';
+    const kycStatusLabel = kycApproved
+      ? 'KYC Done · Approved'
+      : verificationStatus === 'rejected'
+        ? 'Action required'
+        : !aadhaarKycDone
+          ? 'ID verification pending'
+          : !liveSelfieSaved
+            ? 'KYC Done · Selfie pending'
+            : !hasPublicPhotos
+              ? 'KYC Done · Add profile & gallery photos'
+              : 'KYC Done · Photo match under review';
+    const pendingReviewReason = kycApproved
+      ? null
+      : verificationStatus === 'rejected'
+        ? (((kyc as any).rejectionReason as string | undefined) || 'Verification rejected. Please review and resubmit.')
+        : !aadhaarKycDone
+          ? 'ID verification is pending.'
+          : !liveSelfieSaved
+            ? 'KYC Done · Selfie pending. Complete your one-time private live selfie.'
+            : !hasPublicPhotos
+              ? 'Upload your profile photo (and up to 9 gallery photos) for photo match.'
+              : 'Photos are queued for manual review against your private selfie (no repeat Aadhaar KYC required).';
 
     return {
       profile: companion,
@@ -177,8 +230,17 @@ export class ProgressEngineService {
       resumeScreen: resumeRoute,
       resumeRoute: resumeRoute,
       draftStatus: actualProfileStatus,
-      verificationStatus: companion?.verificationStatus || 'not_started',
+      verificationStatus,
       applicationStatus: isSubmitted ? actualProfileStatus : 'draft',
+      idVerified,
+      aadhaarKycDone,
+      liveSelfieSaved,
+      selfieSubmitted,
+      livenessSubmitted,
+      kycApproved,
+      kycStatusLabel,
+      photoMatchStatus,
+      pendingReviewReason,
       lastUpdated: new Date().toISOString(),
       hasStarted: completedModules.length > 0,
       termsAccepted: companion?.termsAccepted ?? false,

@@ -1,0 +1,461 @@
+import { BadRequestException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import * as crypto from 'crypto';
+import type { SupportedGovtIdType } from './dto/kyc.dto';
+
+export type GovtIdEnv = 'demo' | 'sandbox' | 'production';
+
+export interface InitiateGovtIdResult {
+  provider: 'cashfree_secure_id' | 'demo_sandbox';
+  environment: GovtIdEnv;
+  isDemo: boolean;
+  verified: boolean;
+  otpRequired: boolean;
+  referenceId?: string;
+  maskedId: string;
+  message: string;
+}
+
+export interface VerifyGovtIdOtpResult {
+  provider: 'cashfree_secure_id' | 'demo_sandbox';
+  environment: GovtIdEnv;
+  isDemo: boolean;
+  verified: boolean;
+  message: string;
+}
+
+export type DigiLockerDocType = 'AADHAAR' | 'PAN' | 'DRIVING_LICENSE';
+
+export interface DigiLockerCreateUrlResult {
+  provider: 'cashfree_digilocker';
+  environment: 'sandbox' | 'production';
+  isSandbox: boolean;
+  documentType: DigiLockerDocType;
+  verificationId: string;
+  referenceId: string | null;
+  url: string;
+  status: string;
+  expiresInSeconds: number;
+  message: string;
+}
+
+export interface DigiLockerStatusResult {
+  provider: 'cashfree_digilocker';
+  environment: 'sandbox' | 'production';
+  isSandbox: boolean;
+  verificationId: string;
+  referenceId: string | null;
+  status: string;
+  documentConsent: string[];
+}
+
+export interface DigiLockerPhotoFetchResult {
+  documentFetched: boolean;
+  photoFetched: boolean;
+  photoByteLength: number | null;
+}
+
+const DEMO_OTP_TTL_MS = 10 * 60 * 1000;
+const DEMO_ACCEPTED_OTP = '123456';
+
+/**
+ * Cashfree Secure ID VRS v2 adapter with strictly isolated local demo mode.
+ *
+ * - Real Cashfree calls require CASHFREE_SECURE_ID_CLIENT_ID,
+ *   CASHFREE_SECURE_ID_CLIENT_SECRET, and CASHFREE_SECURE_ID_BASE_URL.
+ * - Demo mode runs ONLY when NODE_ENV !== 'production' AND
+ *   KYC_DEMO_ADAPTER_ENABLED === 'true', and always returns isDemo: true.
+ * - Sandbox or demo verification NEVER approves production KYC.
+ * - Never logs full ID numbers, OTPs, or secrets.
+ */
+@Injectable()
+export class CashfreeSecureIdService {
+  private readonly logger = new Logger(CashfreeSecureIdService.name);
+  private readonly timeoutMs = 12_000;
+  private readonly demoRefs = new Map<string, { companionId: string; expiresAt: number }>();
+
+  hasCashfreeConfig(): boolean {
+    return Boolean(
+      process.env.CASHFREE_SECURE_ID_CLIENT_ID?.trim() &&
+        process.env.CASHFREE_SECURE_ID_CLIENT_SECRET?.trim() &&
+        process.env.CASHFREE_SECURE_ID_BASE_URL?.trim(),
+    );
+  }
+
+  isDemoAdapterEnabled(): boolean {
+    return (
+      process.env.NODE_ENV !== 'production' &&
+      process.env.KYC_DEMO_ADAPTER_ENABLED === 'true'
+    );
+  }
+
+  private getBaseUrl(): string {
+    return (process.env.CASHFREE_SECURE_ID_BASE_URL || '').trim().replace(/\/+$/, '');
+  }
+
+  private getEnvironment(): 'sandbox' | 'production' {
+    return /sandbox\.cashfree\.com/i.test(this.getBaseUrl()) ? 'sandbox' : 'production';
+  }
+
+  private getHeaders(): Record<string, string> {
+    return {
+      'Content-Type': 'application/json',
+      'x-client-id': process.env.CASHFREE_SECURE_ID_CLIENT_ID!.trim(),
+      'x-client-secret': process.env.CASHFREE_SECURE_ID_CLIENT_SECRET!.trim(),
+      'x-api-version': (process.env.CASHFREE_SECURE_ID_API_VERSION || '2025-11-01').trim(),
+    };
+  }
+
+  private async postJson(path: string, body: Record<string, unknown>): Promise<any> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const res = await fetch(`${this.getBaseUrl()}${path}`, {
+        method: 'POST',
+        headers: this.getHeaders(),
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const sanitizedMsg =
+          typeof json?.message === 'string' && json.message.length <= 160
+            ? json.message
+            : `Provider returned HTTP ${res.status}.`;
+        this.logger.warn(`Cashfree Secure ID ${path} returned HTTP ${res.status}.`);
+        if (res.status >= 400 && res.status < 500 && res.status !== 401 && res.status !== 403) {
+          throw new BadRequestException(sanitizedMsg);
+        }
+        throw new ServiceUnavailableException('Govt-ID provider is temporarily unavailable. Please retry.');
+      }
+      return json;
+    } catch (err: any) {
+      if (err instanceof BadRequestException || err instanceof ServiceUnavailableException) {
+        throw err;
+      }
+      this.logger.warn(`Cashfree Secure ID ${path} request failed or timed out.`);
+      throw new ServiceUnavailableException('Govt-ID provider request timed out or failed. Please retry.');
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async getJson(path: string): Promise<any> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const res = await fetch(`${this.getBaseUrl()}${path}`, {
+        method: 'GET',
+        headers: this.getHeaders(),
+        signal: controller.signal,
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const sanitizedMsg =
+          typeof json?.message === 'string' && json.message.length <= 160
+            ? json.message
+            : `Provider returned HTTP ${res.status}.`;
+        this.logger.warn(`Cashfree Secure ID GET ${path.split('?')[0]} returned HTTP ${res.status}.`);
+        if (res.status >= 400 && res.status < 500 && res.status !== 401 && res.status !== 403) {
+          throw new BadRequestException(sanitizedMsg);
+        }
+        throw new ServiceUnavailableException('DigiLocker provider is temporarily unavailable. Please retry.');
+      }
+      return json;
+    } catch (err: any) {
+      if (err instanceof BadRequestException || err instanceof ServiceUnavailableException) {
+        throw err;
+      }
+      this.logger.warn(`Cashfree Secure ID GET ${path.split('?')[0]} failed or timed out.`);
+      throw new ServiceUnavailableException('DigiLocker provider request timed out or failed. Please retry.');
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async createDigiLockerUrl(
+    verificationId: string,
+    redirectUrl: string,
+    documentType: DigiLockerDocType = 'AADHAAR',
+  ): Promise<DigiLockerCreateUrlResult> {
+    if (!this.hasCashfreeConfig()) {
+      throw new ServiceUnavailableException(
+        'Cashfree DigiLocker is not configured on this server. No verification was started.',
+      );
+    }
+    const env = this.getEnvironment();
+    const data = await this.postJson('/digilocker', {
+      verification_id: verificationId,
+      document_requested: [documentType],
+      redirect_url: redirectUrl,
+      user_flow: 'signup',
+    });
+    const url = typeof data?.url === 'string' ? data.url.trim() : '';
+    if (!url || !/^https:\/\//i.test(url)) {
+      throw new ServiceUnavailableException(
+        'DigiLocker did not return a valid HTTPS consent URL. Please retry.',
+      );
+    }
+    const referenceId = data?.reference_id != null ? String(data.reference_id) : null;
+    const status = String(data?.status || 'PENDING').toUpperCase();
+    return {
+      provider: 'cashfree_digilocker',
+      environment: env,
+      isSandbox: env === 'sandbox',
+      documentType,
+      verificationId: String(data?.verification_id || verificationId),
+      referenceId,
+      url,
+      status,
+      expiresInSeconds: 600,
+      message:
+        env === 'sandbox'
+          ? `Sandbox DigiLocker link ready for ${documentType}. Complete OTP & consent; sandbox never approves live KYC.`
+          : `Complete OTP and share consent on DigiLocker to verify your ${documentType}.`,
+    };
+  }
+
+  async getDigiLockerStatus(verificationId: string): Promise<DigiLockerStatusResult> {
+    if (!this.hasCashfreeConfig()) {
+      throw new ServiceUnavailableException(
+        'Cashfree DigiLocker is not configured on this server.',
+      );
+    }
+    const env = this.getEnvironment();
+    const data = await this.getJson(
+      `/digilocker?verification_id=${encodeURIComponent(verificationId)}`,
+    );
+    const status = String(data?.status || 'PENDING').toUpperCase();
+    const documentConsent = Array.isArray(data?.document_consent)
+      ? data.document_consent.map((d: unknown) => String(d).toUpperCase())
+      : [];
+    return {
+      provider: 'cashfree_digilocker',
+      environment: env,
+      isSandbox: env === 'sandbox',
+      verificationId: String(data?.verification_id || verificationId),
+      referenceId: data?.reference_id != null ? String(data.reference_id) : null,
+      status,
+      documentConsent,
+    };
+  }
+
+  /**
+   * Calls GET /digilocker/document/{documentType} and validates presence strictly in memory.
+   * - For AADHAAR: requires non-empty `photo_link` (measured and discarded immediately).
+   * - For PAN / DRIVING_LICENSE: accepts `photo_link` if present, or verified record/XML/PDF presence.
+   * Never returns, persists, or logs `photo_link`, raw image bytes, XML, PDF, or ID numbers.
+   */
+  async fetchDigiLockerAadhaarPhotoMeta(
+    verificationId: string,
+    documentType: DigiLockerDocType = 'AADHAAR',
+  ): Promise<DigiLockerPhotoFetchResult> {
+    if (!this.hasCashfreeConfig()) {
+      throw new ServiceUnavailableException(
+        'Cashfree DigiLocker is not configured on this server.',
+      );
+    }
+    const data = await this.getJson(
+      `/digilocker/document/${documentType}?verification_id=${encodeURIComponent(verificationId)}`,
+    );
+    let rawPhoto: string | null =
+      typeof data?.photo_link === 'string' && data.photo_link.trim().length > 0
+        ? data.photo_link.trim()
+        : null;
+    let photoByteLength: number | null = null;
+    if (rawPhoto) {
+      const cleanB64 = rawPhoto.replace(/^data:image\/[a-zA-Z+]+;base64,/, '');
+      const measured = Buffer.from(cleanB64, 'base64').length;
+      rawPhoto = null;
+      if (measured > 0) photoByteLength = measured;
+    }
+    const photoFetched = photoByteLength !== null;
+    if (documentType === 'AADHAAR') {
+      return { documentFetched: photoFetched, photoFetched, photoByteLength };
+    }
+    const docPresent =
+      photoFetched ||
+      String(data?.status || '').toUpperCase() === 'SUCCESS' ||
+      Boolean(data?.xml_file || data?.pdf_file || data?.pan_number || data?.dl_number || data?.name);
+    return { documentFetched: docPresent, photoFetched, photoByteLength };
+  }
+
+  async initiate(
+    companionId: string,
+    documentType: SupportedGovtIdType,
+    normalizedId: string,
+    maskedId: string,
+    dateOfBirth?: string,
+  ): Promise<InitiateGovtIdResult> {
+    if (this.hasCashfreeConfig()) {
+      const env = this.getEnvironment();
+      if (documentType === 'AADHAAR') {
+        const data = await this.postJson('/offline-aadhaar/otp', {
+          aadhaar_number: normalizedId,
+        });
+        const refId = String(data?.ref_id || '').trim();
+        if (!refId) {
+          throw new ServiceUnavailableException(
+            'Aadhaar OKYC provider did not return a reference ID. Please retry.',
+          );
+        }
+        return {
+          provider: 'cashfree_secure_id',
+          environment: env,
+          isDemo: false,
+          verified: false,
+          otpRequired: true,
+          referenceId: refId,
+          maskedId,
+          message:
+            env === 'sandbox'
+              ? 'Sandbox Aadhaar OTP initiated. Sandbox results never approve production KYC.'
+              : 'OTP sent to your Aadhaar-registered mobile number.',
+        };
+      }
+
+      if (documentType === 'PAN') {
+        const data = await this.postJson('/pan', {
+          pan: normalizedId,
+        });
+        const valid =
+          data?.valid === true ||
+          String(data?.status || '').toUpperCase() === 'VALID';
+        if (!valid) {
+          throw new BadRequestException('PAN could not be verified with official records. Please check the number.');
+        }
+        return {
+          provider: 'cashfree_secure_id',
+          environment: env,
+          isDemo: false,
+          verified: true,
+          otpRequired: false,
+          maskedId,
+          message:
+            env === 'sandbox'
+              ? 'PAN verified in Cashfree Sandbox (does not approve production KYC). KYC Done · Selfie pending.'
+              : 'PAN record verified. KYC Done · Selfie pending.',
+        };
+      }
+
+      // DRIVING_LICENCE
+      const verificationId = `cb_dl_${crypto.randomBytes(8).toString('hex')}`;
+      const data = await this.postJson('/driving-license', {
+        verification_id: verificationId,
+        dl_number: normalizedId,
+        dob: dateOfBirth,
+      });
+      const valid =
+        String(data?.status || '').toUpperCase() === 'VALID' ||
+        data?.valid === true;
+      if (!valid) {
+        throw new BadRequestException('Driving Licence could not be verified. Check DL number and DOB.');
+      }
+      return {
+        provider: 'cashfree_secure_id',
+        environment: env,
+        isDemo: false,
+        verified: true,
+        otpRequired: false,
+        maskedId,
+        message:
+          env === 'sandbox'
+            ? 'Driving Licence verified in Cashfree Sandbox (does not approve production KYC). KYC Done · Selfie pending.'
+            : 'Driving Licence record verified. KYC Done · Selfie pending.',
+      };
+    }
+
+    if (this.isDemoAdapterEnabled()) {
+      if (documentType === 'AADHAAR') {
+        const refId = `DEMO-REF-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+        this.demoRefs.set(refId, {
+          companionId,
+          expiresAt: Date.now() + DEMO_OTP_TTL_MS,
+        });
+        this.logger.log(`[DEMO SANDBOX] Issued synthetic Aadhaar ref for ${maskedId} (no real SMS sent).`);
+        return {
+          provider: 'demo_sandbox',
+          environment: 'demo',
+          isDemo: true,
+          verified: false,
+          otpRequired: true,
+          referenceId: refId,
+          maskedId,
+          message:
+            'DEMO SANDBOX (not production KYC): Enter test OTP 123456. No real UIDAI OTP was sent.',
+        };
+      }
+
+      return {
+        provider: 'demo_sandbox',
+        environment: 'demo',
+        isDemo: true,
+        verified: true,
+        otpRequired: false,
+        maskedId,
+        message: `DEMO SANDBOX (not production KYC): ${documentType} (${maskedId}) record check simulated. KYC Done · Selfie pending.`,
+      };
+    }
+
+    throw new ServiceUnavailableException(
+      `Govt-ID verification provider is not configured for ${documentType} (${maskedId}). No verification or approval was performed.`,
+    );
+  }
+
+  async verifyAadhaarOtp(
+    companionId: string,
+    referenceId: string,
+    otp: string,
+  ): Promise<VerifyGovtIdOtpResult> {
+    if (this.hasCashfreeConfig()) {
+      const env = this.getEnvironment();
+      const data = await this.postJson('/offline-aadhaar/verify', {
+        ref_id: referenceId,
+        otp,
+      });
+      const ok =
+        String(data?.status || '').toUpperCase() === 'VALID' ||
+        String(data?.status || '').toUpperCase() === 'SUCCESS' ||
+        data?.verified === true;
+      if (!ok) {
+        throw new BadRequestException('Invalid or expired Aadhaar OTP. Please retry or request a new OTP.');
+      }
+      return {
+        provider: 'cashfree_secure_id',
+        environment: env,
+        isDemo: false,
+        verified: true,
+        message:
+          env === 'sandbox'
+            ? 'Aadhaar verified in Cashfree Sandbox (does not approve production KYC). KYC Done · Selfie pending.'
+            : 'Aadhaar verified. KYC Done · Selfie pending.',
+      };
+    }
+
+    if (this.isDemoAdapterEnabled()) {
+      const entry = this.demoRefs.get(referenceId);
+      if (!entry || entry.companionId !== companionId) {
+        throw new BadRequestException('Demo verification reference not found. Please request a new OTP.');
+      }
+      if (Date.now() > entry.expiresAt) {
+        this.demoRefs.delete(referenceId);
+        throw new BadRequestException('Demo OTP reference expired. Please request a new OTP.');
+      }
+      if (otp !== DEMO_ACCEPTED_OTP) {
+        throw new BadRequestException('Invalid OTP (demo sandbox accepts 123456).');
+      }
+      this.demoRefs.delete(referenceId);
+      return {
+        provider: 'demo_sandbox',
+        environment: 'demo',
+        isDemo: true,
+        verified: true,
+        message:
+          'DEMO SANDBOX (not production KYC): Aadhaar verified. KYC Done · Selfie pending.',
+      };
+    }
+
+    throw new ServiceUnavailableException(
+      'Aadhaar OKYC verification provider is not configured. Please try again later.',
+    );
+  }
+}

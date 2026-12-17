@@ -7,10 +7,11 @@ import {
   ConnectedSocket,
 } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
-import { Logger } from '@nestjs/common';
+import { Logger, Optional } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { parseCorsOrigin } from '../../config/redis';
+import { FcmService } from './fcm.service';
 
 @WebSocketGateway({
   cors: {
@@ -30,6 +31,7 @@ export class NotificationsGateway implements OnGatewayConnection, OnGatewayDisco
   constructor(
     private readonly jwtService: JwtService,
     private readonly configService: ConfigService,
+    @Optional() private readonly fcmService?: FcmService,
   ) {}
 
   async handleConnection(client: Socket) {
@@ -98,6 +100,34 @@ export class NotificationsGateway implements OnGatewayConnection, OnGatewayDisco
       sockets.forEach(socketId => {
         this.server.to(socketId).emit('notification', notificationData);
       });
+    }
+    if (this.fcmService && notificationData?.title) {
+      const category = String(notificationData.category || notificationData.type || 'system');
+      const rawData =
+        typeof notificationData.data === 'string'
+          ? (() => {
+              try {
+                return JSON.parse(notificationData.data);
+              } catch {
+                return {};
+              }
+            })()
+          : notificationData.data || {};
+      void this.fcmService
+        .sendToCompanion(companionId, {
+          title: String(notificationData.title),
+          body: String(notificationData.body || ''),
+          category,
+          data: {
+            ...rawData,
+            notificationId: notificationData.notificationId || notificationData.id || '',
+            type: String(notificationData.type || category),
+            category,
+            route: notificationData.actionRoute || rawData.route || '',
+            params: notificationData.actionParams || rawData.params || undefined,
+          },
+        })
+        .catch(() => undefined);
     }
   }
 

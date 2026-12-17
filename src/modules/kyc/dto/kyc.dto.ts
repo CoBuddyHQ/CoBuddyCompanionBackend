@@ -1,4 +1,4 @@
-import { IsString, IsOptional, IsDateString, IsEmail, IsBoolean } from 'class-validator';
+import { IsString, IsOptional, IsDateString, IsEmail, IsBoolean, IsIn } from 'class-validator';
 import { Transform } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
@@ -266,4 +266,50 @@ export class SaveUpiDto {
   @ApiPropertyOptional({ example: true })
   @IsOptional() @IsBoolean()
   isPrimary?: boolean;
+}
+
+export type SupportedGovtIdType = 'AADHAAR' | 'PAN' | 'DRIVING_LICENCE';
+
+export class InitiateGovtIdDto {
+  @ApiProperty({ enum: ['AADHAAR', 'PAN', 'DRIVING_LICENCE'] })
+  @IsIn(['AADHAAR', 'PAN', 'DRIVING_LICENCE'])
+  documentType: SupportedGovtIdType;
+
+  @ApiProperty({ description: 'Raw ID/VID entered by user; validated and masked server-side, never logged.' })
+  @IsString()
+  idNumber: string;
+
+  @ApiPropertyOptional({ example: '1995-04-20', description: 'Required for Driving Licence record check (YYYY-MM-DD).' })
+  @IsOptional()
+  @IsString()
+  dateOfBirth?: string;
+
+  @ApiProperty({ example: true })
+  @IsBoolean()
+  consentAccepted: boolean;
+}
+
+export class VerifyGovtIdOtpDto {
+  @ApiProperty({ enum: ['AADHAAR', 'PAN', 'DRIVING_LICENCE'] })
+  @IsIn(['AADHAAR', 'PAN', 'DRIVING_LICENCE'])
+  documentType: SupportedGovtIdType;
+
+  @ApiProperty({ description: 'Provider-issued verification reference ID' })
+  @IsString()
+  referenceId: string;
+
+  @ApiProperty({ description: '6-digit OTP sent to UIDAI-registered mobile; never logged.' })
+  @IsString()
+  otp: string;
+}
+
+export class StartDigiLockerDto {
+  @ApiProperty({ example: true, description: 'Explicit user consent for DigiLocker verification.' })
+  @IsBoolean()
+  consentAccepted: boolean;
+
+  @ApiPropertyOptional({ enum: ['AADHAAR', 'PAN', 'DRIVING_LICENCE', 'DRIVING_LICENSE'], default: 'AADHAAR' })
+  @IsOptional()
+  @IsIn(['AADHAAR', 'PAN', 'DRIVING_LICENCE', 'DRIVING_LICENSE'])
+  documentType?: 'AADHAAR' | 'PAN' | 'DRIVING_LICENCE' | 'DRIVING_LICENSE';
 }

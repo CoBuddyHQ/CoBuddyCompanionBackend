@@ -966,6 +966,7 @@ model UploadedFile {
 
   companion Companion @relation(fields: [companionId], references: [id], onDelete: Cascade)
 
+  @@index([companionId])
   @@map("uploaded_files")
 }
 

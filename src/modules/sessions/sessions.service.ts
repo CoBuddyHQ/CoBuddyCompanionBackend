@@ -225,6 +225,54 @@ export class SessionsService {
     return 4;
   }
 
+  private async reconcileIfStale(s: any, nowMs: number): Promise<'completed' | 'cancelled' | null> {
+    const STALE_ABANDONED_MS = 2 * 60 * 60 * 1000;
+    const status = String(s?.status || '').toLowerCase();
+    const checkInOrCreatedMs = new Date(s?.checkInTime || s?.createdAt || 0).getTime();
+    const scheduledEndMs = new Date(s?.scheduledEnd || 0).getTime();
+    const startedMs = new Date(s?.checkInTime || s?.scheduledStart || s?.createdAt || 0).getTime();
+    const totalDurationMs = Math.max(15, Number(s?.durationMinutes || 60)) * 60_000;
+
+    if (status === 'checked_in' && Number.isFinite(checkInOrCreatedMs) && checkInOrCreatedMs > 0) {
+      if (nowMs - checkInOrCreatedMs > STALE_ABANDONED_MS) {
+        const reconciled = await this.reconcileStaleSession(
+          s,
+          'cancelled',
+          new Date(checkInOrCreatedMs + STALE_ABANDONED_MS),
+          'Stale unstarted check-in session expired',
+        );
+        return reconciled ? 'cancelled' : null;
+      }
+    }
+
+    if ((status === 'upcoming' || status === 'pre_arrival') && Number.isFinite(scheduledEndMs) && scheduledEndMs > 0) {
+      if (nowMs - scheduledEndMs > STALE_ABANDONED_MS) {
+        const reconciled = await this.reconcileStaleSession(
+          s,
+          'cancelled',
+          new Date(scheduledEndMs + STALE_ABANDONED_MS),
+          'Scheduled session window expired',
+        );
+        return reconciled ? 'cancelled' : null;
+      }
+    }
+
+    if ((status === 'active' || status === 'extending') && Number.isFinite(startedMs) && startedMs > 0) {
+      const expectedEndMs = startedMs + totalDurationMs;
+      if (nowMs - expectedEndMs > STALE_ABANDONED_MS) {
+        const reconciled = await this.reconcileStaleSession(
+          s,
+          'completed',
+          new Date(expectedEndMs),
+          'Overdue active session auto-completed',
+        );
+        return reconciled ? 'completed' : null;
+      }
+    }
+
+    return null;
+  }
+
   // ── GET /companion/sessions/upcoming ─────────────────────────────────────
   async getUpcoming(companionId: string) {
     const sessions = await this.prisma.session.findMany({
@@ -237,53 +285,11 @@ export class SessionsService {
     });
 
     const nowMs = Date.now();
-    const STALE_ABANDONED_MS = 2 * 60 * 60 * 1000;
     const activeUpcoming: any[] = [];
 
     for (const s of sessions) {
-      const status = String(s?.status || '').toLowerCase();
-      const checkInOrCreatedMs = new Date(s?.checkInTime || s?.createdAt || 0).getTime();
-      const scheduledEndMs = new Date(s?.scheduledEnd || 0).getTime();
-      const startedMs = new Date(s?.checkInTime || s?.scheduledStart || s?.createdAt || 0).getTime();
-      const totalDurationMs = Math.max(15, Number(s?.durationMinutes || 60)) * 60_000;
-
-      if (status === 'checked_in' && Number.isFinite(checkInOrCreatedMs) && checkInOrCreatedMs > 0) {
-        if (nowMs - checkInOrCreatedMs > STALE_ABANDONED_MS) {
-          const reconciled = await this.reconcileStaleSession(
-            s,
-            'cancelled',
-            new Date(checkInOrCreatedMs + STALE_ABANDONED_MS),
-            'Stale unstarted check-in session expired',
-          );
-          if (reconciled) continue;
-        }
-      }
-
-      if ((status === 'upcoming' || status === 'pre_arrival') && Number.isFinite(scheduledEndMs) && scheduledEndMs > 0) {
-        if (nowMs - scheduledEndMs > STALE_ABANDONED_MS) {
-          const reconciled = await this.reconcileStaleSession(
-            s,
-            'cancelled',
-            new Date(scheduledEndMs + STALE_ABANDONED_MS),
-            'Scheduled session window expired',
-          );
-          if (reconciled) continue;
-        }
-      }
-
-      if ((status === 'active' || status === 'extending') && Number.isFinite(startedMs) && startedMs > 0) {
-        const expectedEndMs = startedMs + totalDurationMs;
-        if (nowMs - expectedEndMs > STALE_ABANDONED_MS) {
-          const reconciled = await this.reconcileStaleSession(
-            s,
-            'completed',
-            new Date(expectedEndMs),
-            'Overdue active session auto-completed',
-          );
-          if (reconciled) continue;
-        }
-      }
-
+      const reconciled = await this.reconcileIfStale(s, nowMs);
+      if (reconciled) continue;
       activeUpcoming.push(s);
     }
 
@@ -341,7 +347,10 @@ export class SessionsService {
       include: { request: { select: { paymentStatus: true, bookingRef: true } } },
     });
     if (!session) throw new NotFoundException('Session not found');
-    return this.toSessionResponse(session);
+    const reconciled = await this.reconcileIfStale(session, Date.now());
+    return this.toSessionResponse(
+      reconciled ? { ...session, status: reconciled } : session,
+    );
   }
 
   // ── GET /companion/sessions/:sessionId/pass ───────────────────────────────

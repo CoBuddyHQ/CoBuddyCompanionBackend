@@ -565,6 +565,9 @@ export class ProfileService {
 
   async updatePhotos(companionId: string, dto: UpdatePhotosDto) {
     if (dto.galleryPhotos !== undefined) {
+      if (dto.galleryPhotos.length > 9) {
+        throw new BadRequestException('Maximum 9 gallery photos allowed');
+      }
       await this.prisma.$transaction(async (tx) => {
         const current = await tx.companion.findUnique({
           where: { id: companionId },

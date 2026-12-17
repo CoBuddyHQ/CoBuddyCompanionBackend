@@ -101,15 +101,40 @@ export class RequestsService {
       data: { status: 'expired' },
     });
 
-    const [requests, total] = await Promise.all([
-      this.prisma.bookingRequest.findMany({
-        where,
-        orderBy,
-        skip: (page - 1) * limit,
-        take: limit,
-      }),
-      this.prisma.bookingRequest.count({ where }),
-    ]);
+    const isUnfilteredStatus = !status || status === 'all';
+    let requests: any[];
+    let total: number;
+    if (isUnfilteredStatus) {
+      // Keep live pending/counter-proposed requests on page 1 so older expired items never hide them.
+      const baseFilters = { ...where };
+      delete baseFilters.status;
+      const [activeRequests, expiredRequests, totalCount] = await Promise.all([
+        this.prisma.bookingRequest.findMany({
+          where: { ...baseFilters, status: { in: ['pending', 'counter_proposed'] } },
+          orderBy,
+          take: Math.max(limit, 50),
+        }),
+        this.prisma.bookingRequest.findMany({
+          where: { ...baseFilters, status: 'expired' },
+          orderBy,
+          take: page * limit,
+        }),
+        this.prisma.bookingRequest.count({ where }),
+      ]);
+      const combined = [...activeRequests, ...expiredRequests];
+      requests = combined.slice((page - 1) * limit, page * limit);
+      total = totalCount;
+    } else {
+      [requests, total] = await Promise.all([
+        this.prisma.bookingRequest.findMany({
+          where,
+          orderBy,
+          skip: (page - 1) * limit,
+          take: limit,
+        }),
+        this.prisma.bookingRequest.count({ where }),
+      ]);
+    }
 
     const unreadCount = await this.prisma.bookingRequest.count({
       where: { companionId, status: 'pending' },

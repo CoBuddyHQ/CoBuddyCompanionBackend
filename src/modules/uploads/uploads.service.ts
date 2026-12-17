@@ -93,16 +93,29 @@ export class UploadsService {
       throw new ServiceUnavailableException('Persistent media storage is not configured');
     }
 
-    const allowedMimeTypes = ['image/jpeg', 'image/png', 'image/webp', 'video/mp4', 'video/quicktime', 'application/pdf'];
-    const allowedExtensions = ['.jpg', '.jpeg', '.png', '.webp', '.pdf', '.mp4', '.mov'];
+    const allowedMimeTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'video/mp4', 'video/quicktime', 'application/pdf'];
+    const allowedExtensions = ['.jpg', '.jpeg', '.jfif', '.png', '.webp', '.pdf', '.mp4', '.mov'];
+    const mimeToExt: Record<string, string> = {
+      'image/jpeg': '.jpg',
+      'image/jpg': '.jpg',
+      'image/png': '.png',
+      'image/webp': '.webp',
+      'application/pdf': '.pdf',
+      'video/mp4': '.mp4',
+      'video/quicktime': '.mov',
+    };
+    const normalizedMime = String(file.mimetype || '').trim().toLowerCase() === 'image/jpg'
+      ? 'image/jpeg'
+      : String(file.mimetype || '').trim().toLowerCase();
 
-    if (!allowedMimeTypes.includes(file.mimetype)) {
+    if (!allowedMimeTypes.includes(normalizedMime)) {
       throw new BadRequestException('Invalid file type. Allowed: JPEG, PNG, WebP, MP4, MOV, PDF');
     }
 
-    const ext = path.extname(file.originalname).toLowerCase();
-    if (!allowedExtensions.includes(ext)) {
-      throw new BadRequestException(`Disallowed file extension (${ext}). Allowed: JPG, PNG, WEBP, PDF, MP4, MOV`);
+    const rawExt = path.extname(file.originalname || '').toLowerCase();
+    const ext = allowedExtensions.includes(rawExt) ? rawExt : mimeToExt[normalizedMime];
+    if (!ext) {
+      throw new BadRequestException(`Disallowed file extension (${rawExt}). Allowed: JPG, PNG, WEBP, PDF, MP4, MOV`);
     }
 
     const maxSize = 10 * 1024 * 1024; // 10MB
@@ -110,31 +123,26 @@ export class UploadsService {
       throw new BadRequestException('File too large. Maximum size is 10MB');
     }
 
-    // Verify magic bytes from file buffer to prevent MIME spoofing
-    if (file.buffer) {
-      const magicMap: { mime: string; bytes: number[]; offset?: number }[] = [
-        { mime: 'image/jpeg', bytes: [0xff, 0xd8, 0xff] },
-        { mime: 'image/png',  bytes: [0x89, 0x50, 0x4e, 0x47] },
-        { mime: 'image/webp', bytes: [0x52, 0x49, 0x46, 0x46], offset: 0 },
-        { mime: 'application/pdf', bytes: [0x25, 0x50, 0x44, 0x46] },
-        { mime: 'video/mp4',  bytes: [0x66, 0x74, 0x79, 0x70], offset: 4 },
-        { mime: 'video/quicktime', bytes: [0x66, 0x74, 0x79, 0x70], offset: 4 },
-      ];
-      const match = magicMap.find(m => m.mime === file.mimetype || (file.mimetype === 'image/jpg' && m.mime === 'image/jpeg'));
-      if (match) {
-        const offset = match.offset ?? 0;
-        let valid = file.buffer.length >= offset + match.bytes.length;
-        if (valid) {
-          for (let i = 0; i < match.bytes.length; i++) {
-            if (file.buffer[offset + i] !== match.bytes[i]) {
-              valid = false;
-              break;
-            }
-          }
-        }
-        if (!valid) {
-          throw new BadRequestException('File content does not match declared type. Upload rejected.');
-        }
+    // Check actual header bytes (allow Android image family swaps like PNG saved as .jpg)
+    if (file.buffer && file.buffer.length >= 4) {
+      const hdr = file.buffer.subarray(0, 16);
+      const hex = hdr.subarray(0, 8).toString('hex');
+      const detected =
+        hex.startsWith('ffd8ff')
+          ? 'image/jpeg'
+          : hex === '89504e470d0a1a0a'
+            ? 'image/png'
+            : hdr.length >= 12 && hdr.toString('ascii', 0, 4) === 'RIFF' && hdr.toString('ascii', 8, 12) === 'WEBP'
+              ? 'image/webp'
+              : hdr.toString('ascii', 0, 5) === '%PDF-'
+                ? 'application/pdf'
+                : hdr.length >= 8 && hdr.toString('ascii', 4, 8) === 'ftyp'
+                  ? 'video/mp4'
+                  : null;
+      const isImagePair = Boolean(detected?.startsWith('image/') && normalizedMime.startsWith('image/'));
+      const isVideoPair = Boolean(detected?.startsWith('video/') && normalizedMime.startsWith('video/'));
+      if (!detected || (detected !== normalizedMime && !isImagePair && !isVideoPair)) {
+        throw new BadRequestException('File content does not match declared type. Upload rejected.');
       }
     }
 
@@ -189,9 +197,11 @@ export class UploadsService {
         key: finalKey,
         category,
         originalName: file.originalname,
-        mimeType: file.mimetype,
+        mimeType: normalizedMime,
         size: file.size,
-        ...(storedLocal && file?.buffer ? { data: Uint8Array.from(file.buffer) } : {}),
+        ...(storedLocal && file?.buffer
+          ? { data: new Uint8Array(file.buffer.buffer, file.buffer.byteOffset, file.buffer.byteLength) as any }
+          : {}),
       },
     });
 
@@ -201,7 +211,7 @@ export class UploadsService {
       url,
       key: finalKey,
       size: file.size,
-      mimeType: file.mimetype,
+      mimeType: normalizedMime,
     };
   }
 
@@ -226,23 +236,34 @@ export class UploadsService {
   }
 
   async streamPrivateFile(companionId: string, fileId: string, res: Response) {
-    const record = await this.prisma.uploadedFile.findFirst({ where: { id: fileId, companionId } });
-    if (!record || !record.key.startsWith('private/')) throw new NotFoundException('Document not found');
+    const meta = await this.prisma.uploadedFile.findFirst({
+      where: { id: fileId, companionId },
+      select: { id: true, key: true, mimeType: true },
+    });
+    if (!meta || !meta.key.startsWith('private/')) throw new NotFoundException('Document not found');
     const root = path.resolve(process.cwd(), 'uploads', 'private');
-    const location = path.resolve(process.cwd(), 'uploads', record.key);
+    const location = path.resolve(process.cwd(), 'uploads', meta.key);
     if (!location.startsWith(root + path.sep)) throw new NotFoundException('Document not found');
 
     res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Type', record.mimeType);
+    res.setHeader('Content-Type', meta.mimeType);
     res.setHeader('Content-Disposition', 'attachment');
 
-    if (fs.existsSync(location)) {
+    const existsOnDisk = await fs.promises
+      .access(location, fs.constants.R_OK)
+      .then(() => true)
+      .catch(() => false);
+    if (existsOnDisk) {
       res.sendFile(location);
       return;
     }
 
-    if (record.data) {
+    const record = await this.prisma.uploadedFile.findUnique({
+      where: { id: meta.id },
+      select: { data: true },
+    });
+    if (record?.data) {
       res.send(Buffer.from(record.data));
       return;
     }
@@ -292,15 +313,15 @@ export class UploadsService {
 
   private async saveLocally(file: Express.Multer.File, key: string): Promise<string> {
     const uploadDir = path.join(process.cwd(), 'uploads', path.dirname(key));
-    if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir, { recursive: true });
+    await fs.promises.mkdir(uploadDir, { recursive: true });
     const filePath = path.join(process.cwd(), 'uploads', key);
-    fs.writeFileSync(filePath, file.buffer);
+    await fs.promises.writeFile(filePath, file.buffer);
     return `/uploads/${key}`;
   }
 
   /**
    * Streams public media (chat_media, profile_photo, gallery) from PostgreSQL fallback
-   * when an Azure ephemeral container restart removed the local disk copy.
+   * with ETag/304 conditional responses so repeat views avoid pulling BYTEA blobs.
    */
   async streamPublicMedia(reqSubPath: string, res: Response): Promise<boolean> {
     const cleanSub = decodeURIComponent(reqSubPath || '').replace(/^\/+/, '').replace(/\.\./g, '');
@@ -308,20 +329,35 @@ export class UploadsService {
     const key = cleanSub.startsWith('public/') ? cleanSub : `public/${cleanSub}`;
     const publicCategories = ['chat_media', 'profile_photo', 'gallery'];
 
-    const record = await this.prisma.uploadedFile
+    const meta = await this.prisma.uploadedFile
       .findFirst({
         where: {
           key,
           category: { in: publicCategories },
         },
+        select: { id: true, size: true, mimeType: true, createdAt: true },
+      })
+      .catch(() => null);
+
+    if (!meta) return false;
+    const etag = `W/"${meta.id}-${meta.size}-${meta.createdAt.getTime()}"`;
+    res.setHeader('ETag', etag);
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    if ((res.req as any)?.headers?.['if-none-match'] === etag) {
+      res.status(304).end();
+      return true;
+    }
+
+    const record = await this.prisma.uploadedFile
+      .findUnique({
+        where: { id: meta.id },
         select: { data: true, mimeType: true },
       })
       .catch(() => null);
 
     if (!record?.data) return false;
-    res.setHeader('Content-Type', record.mimeType || 'image/jpeg');
-    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Content-Type', record.mimeType || meta.mimeType || 'image/jpeg');
     res.send(Buffer.from(record.data));
     return true;
   }

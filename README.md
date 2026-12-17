@@ -340,3 +340,14 @@ npm run lint
 * **Hosted OTP Security Behavior**: `docker-entrypoint.sh` unconditionally enforces `NODE_ENV=production` and `OTP_TEST_BYPASS_ENABLED=false` (and unsets `OTP_TEST_ALLOWED_PHONES`) when `WEBSITE_SITE_NAME` is set. Configure valid MSG91 credentials on Azure for live SMS/widget OTP; otherwise `/api/v1/auth/companion/otp/send` returns `503 SERVICE_UNAVAILABLE`.
 * **Authoritative Payment Reconciliation**: Before throwing `"Booking payment must be confirmed before starting this session."`, `SessionsService.assertBookingPaymentConfirmed` queries Customer Backend `GET /api/v1/internal/bookings/:id/payment-status` (authenticated with `X-Internal-Service-Key`). Paid/completed bookings reconcile locally to `'paid'` so Check-In proceeds cleanly; truly unpaid bookings remain blocked.
 * **Performance Insights Query**: `GET /api/v1/companion/dashboard/performance` now forwards `?period=week|month` to `DashboardService.getPerformanceInsights`. *(Note: `views`, `delta`, `avgResponseTime`, and `profileClickThrough` are still derived heuristically rather than from dedicated analytics tables.)*
+
+---
+
+## 11. December 17, 2026 Update — DigiLocker, Upload Performance & FCM Push
+
+* **Cashfree Secure ID / DigiLocker V2 KYC**: Added provider-backed DigiLocker initiation/status routes (`AADHAAR`, `PAN`, `DRIVING_LICENSE`), face-verification and 9-photo gallery limits without repeating Aadhaar KYC, and additive index migration `20261217190000_uploaded_files_companion_idx` (`CREATE INDEX IF NOT EXISTS "uploaded_files_companionId_idx"`).
+* **Upload Validation & Streaming Fixes**:
+  * Header validation reads only the first 16 bytes, normalizes Android `image/jpg`/`.jfif`/extensionless uploads, and rejects spoofed content.
+  * `streamPrivateFile` and `streamPublicMedia` query metadata first (avoiding unnecessary `BYTEA` reads), add `ETag`/`304` caching, use async filesystem calls, and configure `pg.Pool` (`DB_POOL_MAX`, default `25`).
+* **FCM Push Dispatch**: Wired `FcmService` into `NotificationsGateway.emitNotification()` with high-priority Android/APNs payloads across 7 notification channels, safe `data` stringification, and automatic stale token pruning. Set `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, and `FIREBASE_PRIVATE_KEY` on Azure to enable live closed-app delivery.
+* **Verification**: `npm run build` exit `0`, Jest **36/36 suites (195/195 tests) PASS**.

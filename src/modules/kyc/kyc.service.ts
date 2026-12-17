@@ -1,10 +1,13 @@
 import { Injectable, NotFoundException, BadRequestException, ConflictException, ServiceUnavailableException, Optional } from '@nestjs/common';
+import * as crypto from 'crypto';
 import { Category } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { ProgressEngineService } from './progress-engine.service';
+import { FaceVerificationService } from './face-verification.service';
+import { CashfreeSecureIdService } from './cashfree-secure-id.service';
 import { InternalBridgeService } from '../internal/internal-bridge.service';
 import { MasterDataService } from '../master-data/master-data.service';
-import { BasicDetailsDto, SaveDeclarationDto, SubmitGovernmentIdDto, UpdateGovernmentIdTypeDto, SubmitSelfieDto, SaveAddressDto, SavePanDto, SaveBankDto, VerifyBankDto, SaveUpiDto } from './dto/kyc.dto';
+import { BasicDetailsDto, SaveDeclarationDto, SubmitGovernmentIdDto, UpdateGovernmentIdTypeDto, SubmitSelfieDto, SaveAddressDto, SavePanDto, SaveBankDto, VerifyBankDto, SaveUpiDto, InitiateGovtIdDto, VerifyGovtIdOtpDto, StartDigiLockerDto, SupportedGovtIdType } from './dto/kyc.dto';
 
 @Injectable()
 export class KycService {
@@ -13,6 +16,8 @@ export class KycService {
     private progressEngine: ProgressEngineService,
     @Optional() private internalBridgeService?: InternalBridgeService,
     @Optional() private masterData?: MasterDataService,
+    @Optional() private faceVerification?: FaceVerificationService,
+    @Optional() private cashfreeSecureId?: CashfreeSecureIdService,
   ) {}
 
   // ─── GET /companion/kyc/status ───────────────────────────────────────────────
@@ -138,6 +143,605 @@ export class KycService {
     return { success: true, onboardingStatus: await this.progressEngine.getOnboardingStatus(companionId), message: 'Government ID type saved successfully.' };
   }
 
+  private maskGovtId(docType: SupportedGovtIdType, normalized: string): string {
+    if (docType === 'AADHAAR') {
+      const last4 = normalized.slice(-4);
+      return normalized.length === 16 ? `XXXX XXXX XXXX ${last4}` : `XXXX XXXX ${last4}`;
+    }
+    if (docType === 'PAN') {
+      return `${normalized.slice(0, 2)}XXXXXX${normalized.slice(-2)}`;
+    }
+    return `****${normalized.slice(-4)}`;
+  }
+
+  private hasCashfreeSecureIdConfig(): boolean {
+    return Boolean(
+      process.env.CASHFREE_SECURE_ID_CLIENT_ID?.trim() &&
+      process.env.CASHFREE_SECURE_ID_CLIENT_SECRET?.trim() &&
+      process.env.CASHFREE_SECURE_ID_BASE_URL?.trim(),
+    );
+  }
+
+  // ─── POST /companion/kyc/govt-id/initiate ────────────────────────────────────
+  // Validates consent and ID format, masks ID before returning/logging, and fails
+  // truthfully with 503 when Cashfree Secure ID credentials are not configured.
+  async initiateGovtIdVerification(companionId: string, dto: InitiateGovtIdDto) {
+    if (!dto?.consentAccepted) {
+      throw new BadRequestException('Explicit consent is required before identity verification.');
+    }
+    const raw = String(dto.idNumber || '').trim();
+    if (!raw) {
+      throw new BadRequestException('Identity number is required.');
+    }
+
+    let normalized = '';
+    if (dto.documentType === 'AADHAAR') {
+      normalized = raw.replace(/[\s-]/g, '');
+      if (!/^\d{12}$/.test(normalized) && !/^\d{16}$/.test(normalized)) {
+        throw new BadRequestException('Enter a valid 12-digit Aadhaar number or 16-digit VID.');
+      }
+    } else if (dto.documentType === 'PAN') {
+      normalized = raw.replace(/\s+/g, '').toUpperCase();
+      if (!/^[A-Z]{5}\d{4}[A-Z]$/.test(normalized)) {
+        throw new BadRequestException('Enter a valid 10-character PAN (e.g. ABCDE1234F).');
+      }
+    } else if (dto.documentType === 'DRIVING_LICENCE') {
+      normalized = raw.replace(/[\s-]/g, '').toUpperCase();
+      if (!/^[A-Z0-9]{8,20}$/.test(normalized)) {
+        throw new BadRequestException('Enter a valid Driving Licence number.');
+      }
+      const dob = String(dto.dateOfBirth || '').trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dob)) {
+        throw new BadRequestException('Enter your date of birth in YYYY-MM-DD format for Driving Licence verification.');
+      }
+    } else {
+      throw new BadRequestException('Unsupported document type.');
+    }
+
+    const maskedId = this.maskGovtId(dto.documentType, normalized);
+    // Idempotent duplicate handling: never reset an already-verified identity.
+    const existingKyc = await this.prisma.companionKYC.findUnique?.({
+      where: { companionId },
+      select: { identitySubmittedAt: true, identityDocumentType: true },
+    });
+    if (existingKyc?.identitySubmittedAt) {
+      const onboardingStatus = await this.progressEngine.getOnboardingStatus?.(companionId);
+      return {
+        verified: true,
+        alreadyVerified: true,
+        otpRequired: false,
+        idVerified: true,
+        isDemo: false,
+        maskedId,
+        kycStatusLabel: onboardingStatus?.kycStatusLabel ?? 'KYC Done · Selfie pending',
+        onboardingStatus,
+        message: 'Identity is already verified. No repeat KYC required.',
+      };
+    }
+
+    // Keep track of chosen ID type without storing raw ID number or approving KYC.
+    await this.prisma.companionKYC.upsert?.({
+      where: { companionId },
+      update: { identityDocumentType: dto.documentType },
+      create: { companionId, identityDocumentType: dto.documentType },
+    });
+
+    if (!this.cashfreeSecureId) {
+      if (!this.hasCashfreeSecureIdConfig()) {
+        throw new ServiceUnavailableException(
+          `Govt-ID verification provider is not configured for ${dto.documentType} (${maskedId}). No verification or approval was performed.`,
+        );
+      }
+      throw new ServiceUnavailableException(
+        'Govt-ID provider adapter is not yet activated in this environment. No verification or approval was performed.',
+      );
+    }
+
+    const result = await this.cashfreeSecureId.initiate(
+      companionId,
+      dto.documentType,
+      normalized,
+      maskedId,
+      dto.dateOfBirth?.trim(),
+    );
+
+    if (result.verified) {
+      await this.prisma.companionKYC.upsert?.({
+        where: { companionId },
+        update: {
+          identityDocumentType: dto.documentType,
+          identitySubmittedAt: new Date(),
+        },
+        create: {
+          companionId,
+          identityDocumentType: dto.documentType,
+          identitySubmittedAt: new Date(),
+        },
+      });
+      const onboardingStatus = await this.progressEngine.getOnboardingStatus?.(companionId);
+      return {
+        ...result,
+        idVerified: true,
+        kycStatusLabel: onboardingStatus?.kycStatusLabel ?? 'KYC Done · Selfie pending',
+        onboardingStatus,
+      };
+    }
+
+    return result;
+  }
+
+  // ─── POST /companion/kyc/govt-id/verify-otp ──────────────────────────────────
+  // OTP step is strictly Aadhaar OKYC only — PAN and Driving Licence never assume OTP.
+  async verifyGovtIdOtp(companionId: string, dto: VerifyGovtIdOtpDto) {
+    if (dto.documentType !== 'AADHAAR') {
+      throw new BadRequestException(
+        'OTP verification is only supported for Aadhaar OKYC. PAN and Driving Licence use record verification.',
+      );
+    }
+    if (!dto.referenceId?.trim()) {
+      throw new BadRequestException('Verification reference ID is required. Please request a new OTP.');
+    }
+    if (!/^\d{6}$/.test(String(dto.otp || '').trim())) {
+      throw new BadRequestException('Enter a valid 6-digit OTP.');
+    }
+
+    // Idempotent duplicate callback guard: never reset verified identity.
+    const existingKyc = await this.prisma.companionKYC.findUnique?.({
+      where: { companionId },
+      select: { identitySubmittedAt: true },
+    });
+    if (existingKyc?.identitySubmittedAt) {
+      const onboardingStatus = await this.progressEngine.getOnboardingStatus?.(companionId);
+      return {
+        verified: true,
+        alreadyVerified: true,
+        idVerified: true,
+        isDemo: false,
+        kycStatusLabel: onboardingStatus?.kycStatusLabel ?? 'KYC Done · Selfie pending',
+        onboardingStatus,
+        message: 'Aadhaar is already verified. No repeat KYC required.',
+      };
+    }
+
+    if (!this.cashfreeSecureId) {
+      if (!this.hasCashfreeSecureIdConfig()) {
+        throw new ServiceUnavailableException(
+          'Aadhaar OKYC verification provider is not configured. Please try again later.',
+        );
+      }
+      throw new ServiceUnavailableException(
+        'Govt-ID provider adapter is not yet activated in this environment. No verification or approval was performed.',
+      );
+    }
+
+    const result = await this.cashfreeSecureId.verifyAadhaarOtp(
+      companionId,
+      dto.referenceId.trim(),
+      dto.otp.trim(),
+    );
+
+    if (result.verified) {
+      await this.prisma.companionKYC.upsert?.({
+        where: { companionId },
+        update: {
+          identityDocumentType: 'AADHAAR',
+          identitySubmittedAt: new Date(),
+        },
+        create: {
+          companionId,
+          identityDocumentType: 'AADHAAR',
+          identitySubmittedAt: new Date(),
+        },
+      });
+    }
+
+    const onboardingStatus = await this.progressEngine.getOnboardingStatus?.(companionId);
+    return {
+      ...result,
+      idVerified: result.verified,
+      kycStatusLabel: onboardingStatus?.kycStatusLabel ?? 'KYC Done · Selfie pending',
+      onboardingStatus,
+    };
+  }
+
+  // ─── POST /companion/kyc/digilocker/initiate ─────────────────────────────────
+  // Strictly scoped DigiLocker V2 flow: OTP + consent URL -> backend AUTHENTICATED check
+  // -> Get Document API `photo_link` verified strictly in memory (never saved/logged).
+  async startDigiLockerAadhaar(companionId: string, dto: StartDigiLockerDto) {
+    if (!dto?.consentAccepted) {
+      throw new BadRequestException('Explicit consent is required before starting DigiLocker verification.');
+    }
+    if (!this.cashfreeSecureId) {
+      throw new ServiceUnavailableException(
+        'Cashfree DigiLocker is not configured on this server. No verification was started.',
+      );
+    }
+
+    const rawDocType = String(dto.documentType || 'AADHAAR').toUpperCase();
+    const docType = rawDocType === 'DRIVING_LICENCE' ? 'DRIVING_LICENSE' : (rawDocType as 'AADHAAR' | 'PAN' | 'DRIVING_LICENSE');
+
+    const existingKyc = await this.prisma.companionKYC.findUnique?.({
+      where: { companionId },
+      select: { declarationConsents: true },
+    });
+    const consents = ((existingKyc?.declarationConsents as Record<string, any>) || {});
+    const existingDl = consents.digilocker;
+    if (
+      existingDl?.status === 'VERIFIED' &&
+      (existingDl?.documentFetched === true || existingDl?.photoFetched === true) &&
+      existingDl?.environment === 'production'
+    ) {
+      return {
+        provider: existingDl.provider,
+        environment: existingDl.environment,
+        isSandbox: false,
+        documentType: existingDl.documentType || docType,
+        verificationId: existingDl.verificationId,
+        referenceId: existingDl.referenceId ?? null,
+        url: null,
+        status: 'VERIFIED',
+        alreadyVerified: true,
+        verified: true,
+        sandboxVerified: false,
+        documentFetched: true,
+        photoFetched: Boolean(existingDl.photoFetched),
+        photoByteLength: existingDl.photoByteLength ?? null,
+        message: 'Identity is already verified via DigiLocker.',
+      };
+    }
+
+    const shortId = companionId.replace(/[^a-zA-Z0-9]/g, '').slice(-8) || 'cmp';
+    const verificationId = `cb_cmp_${shortId}_${crypto.randomBytes(6).toString('hex')}`;
+    const redirectUrl =
+      process.env.CASHFREE_DIGILOCKER_REDIRECT_URL?.trim() || 'https://www.cashfree.com';
+
+    const created = await this.cashfreeSecureId.createDigiLockerUrl(verificationId, redirectUrl, docType);
+    const meta = {
+      provider: created.provider,
+      environment: created.environment,
+      isSandbox: created.isSandbox,
+      verificationId: created.verificationId,
+      referenceId: created.referenceId,
+      documentType: docType,
+      status: created.status,
+      documentFetched: false,
+      photoFetched: false,
+      photoByteLength: null,
+      initiatedAt: new Date().toISOString(),
+      authenticatedAt: null,
+      verifiedAt: null,
+    };
+
+    await this.prisma.companionKYC.upsert?.({
+      where: { companionId },
+      update: {
+        identityDocumentType: docType === 'DRIVING_LICENSE' ? 'DRIVING_LICENCE' : docType,
+        declarationConsents: { ...consents, digilocker: meta },
+      },
+      create: {
+        companionId,
+        identityDocumentType: docType === 'DRIVING_LICENSE' ? 'DRIVING_LICENCE' : docType,
+        declarationConsents: { digilocker: meta },
+      },
+    });
+
+    return {
+      ...created,
+      verified: false,
+      sandboxVerified: false,
+      documentFetched: false,
+      photoFetched: false,
+      photoByteLength: null,
+    };
+  }
+
+  // ─── GET /companion/kyc/digilocker/status ────────────────────────────────────
+  // Checks AUTHENTICATED status, then fetches Aadhaar `photo_link` strictly in memory.
+  // Never saves or logs `photo_link`, raw image bytes, XML, Aadhaar number, or OTP.
+  async checkDigiLockerAadhaarStatus(companionId: string, requestedVerificationId?: string) {
+    const existingKyc = await this.prisma.companionKYC.findUnique?.({
+      where: { companionId },
+      select: { declarationConsents: true },
+    });
+    const consents = ((existingKyc?.declarationConsents as Record<string, any>) || {});
+    const stored = consents.digilocker;
+    if (!stored?.verificationId) {
+      return {
+        provider: 'cashfree_digilocker',
+        environment: null,
+        isSandbox: false,
+        verificationId: null,
+        referenceId: null,
+        status: 'NOT_STARTED',
+        verified: false,
+        sandboxVerified: false,
+        photoFetched: false,
+        photoByteLength: null,
+        message: 'DigiLocker verification has not been started yet.',
+      };
+    }
+
+    const reqId = requestedVerificationId?.trim();
+    if (reqId && reqId !== stored.verificationId) {
+      throw new BadRequestException('Verification session does not belong to this account.');
+    }
+
+    const storedDocType: 'AADHAAR' | 'PAN' | 'DRIVING_LICENSE' =
+      stored.documentType === 'PAN'
+        ? 'PAN'
+        : stored.documentType === 'DRIVING_LICENSE' || stored.documentType === 'DRIVING_LICENCE'
+          ? 'DRIVING_LICENSE'
+          : 'AADHAAR';
+
+    if (
+      (stored.status === 'VERIFIED' || stored.status === 'VERIFIED_SANDBOX') &&
+      (stored.documentFetched === true || stored.photoFetched === true)
+    ) {
+      const isSandbox = stored.environment === 'sandbox';
+      return {
+        provider: stored.provider || 'cashfree_digilocker',
+        environment: stored.environment,
+        isSandbox,
+        documentType: storedDocType,
+        verificationId: stored.verificationId,
+        referenceId: stored.referenceId ?? null,
+        status: stored.status,
+        verified: !isSandbox,
+        sandboxVerified: isSandbox,
+        documentFetched: true,
+        photoFetched: Boolean(stored.photoFetched),
+        photoByteLength: stored.photoByteLength ?? null,
+        authenticatedAt: stored.authenticatedAt ?? null,
+        verifiedAt: stored.verifiedAt ?? null,
+        message: isSandbox
+          ? `Your ${storedDocType} was verified via DigiLocker in test mode. Test verification does not approve live KYC.`
+          : `Your ${storedDocType} has been securely verified via DigiLocker.`,
+      };
+    }
+
+    if (!this.cashfreeSecureId) {
+      throw new ServiceUnavailableException(
+        'Cashfree DigiLocker is not configured on this server.',
+      );
+    }
+
+    const dlStatus = await this.cashfreeSecureId.getDigiLockerStatus(stored.verificationId);
+    if (dlStatus.status !== 'AUTHENTICATED') {
+      const nextMeta = {
+        ...stored,
+        referenceId: dlStatus.referenceId ?? stored.referenceId ?? null,
+        status: dlStatus.status,
+        environment: dlStatus.environment,
+        isSandbox: dlStatus.isSandbox,
+      };
+      await this.prisma.companionKYC.upsert?.({
+        where: { companionId },
+        update: { declarationConsents: { ...consents, digilocker: nextMeta } },
+        create: { companionId, identityDocumentType: 'AADHAAR', declarationConsents: { digilocker: nextMeta } },
+      });
+      return {
+        provider: dlStatus.provider,
+        environment: dlStatus.environment,
+        isSandbox: dlStatus.isSandbox,
+        verificationId: dlStatus.verificationId,
+        referenceId: nextMeta.referenceId,
+        status: dlStatus.status,
+        verified: false,
+        sandboxVerified: false,
+        photoFetched: false,
+        photoByteLength: null,
+        message:
+          dlStatus.status === 'PENDING'
+            ? 'Waiting for Aadhaar OTP and consent completion on DigiLocker.'
+            : `DigiLocker status: ${dlStatus.status}. Please retry if incomplete.`,
+      };
+    }
+
+    const authenticatedAt = stored.authenticatedAt || new Date().toISOString();
+    const photoMeta = await this.cashfreeSecureId.fetchDigiLockerAadhaarPhotoMeta(
+      stored.verificationId,
+      storedDocType,
+    );
+    const docOk =
+      storedDocType === 'AADHAAR' ? photoMeta.photoFetched : photoMeta.documentFetched;
+    if (!docOk) {
+      const missingStatus = storedDocType === 'AADHAAR' ? 'PHOTO_MISSING' : 'DOCUMENT_MISSING';
+      const missingMeta = {
+        ...stored,
+        referenceId: dlStatus.referenceId ?? stored.referenceId ?? null,
+        documentType: storedDocType,
+        status: missingStatus,
+        environment: dlStatus.environment,
+        isSandbox: dlStatus.isSandbox,
+        documentFetched: false,
+        photoFetched: false,
+        photoByteLength: null,
+        authenticatedAt,
+      };
+      await this.prisma.companionKYC.upsert?.({
+        where: { companionId },
+        update: { declarationConsents: { ...consents, digilocker: missingMeta } },
+        create: {
+          companionId,
+          identityDocumentType: storedDocType === 'DRIVING_LICENSE' ? 'DRIVING_LICENCE' : storedDocType,
+          declarationConsents: { digilocker: missingMeta },
+        },
+      });
+      return {
+        provider: dlStatus.provider,
+        environment: dlStatus.environment,
+        isSandbox: dlStatus.isSandbox,
+        documentType: storedDocType,
+        verificationId: dlStatus.verificationId,
+        referenceId: missingMeta.referenceId,
+        status: missingStatus,
+        verified: false,
+        sandboxVerified: false,
+        documentFetched: false,
+        photoFetched: false,
+        photoByteLength: null,
+        authenticatedAt,
+        message:
+          storedDocType === 'AADHAAR'
+            ? 'DigiLocker authenticated, but Aadhaar photo was not returned. Verification was not marked complete.'
+            : `DigiLocker authenticated, but ${storedDocType} document details were not returned. Please retry.`,
+      };
+    }
+
+    const verifiedAt = new Date().toISOString();
+    const isSandbox = dlStatus.environment === 'sandbox';
+    const nextStatus = isSandbox ? 'VERIFIED_SANDBOX' : 'VERIFIED';
+    const doneMeta = {
+      ...stored,
+      referenceId: dlStatus.referenceId ?? stored.referenceId ?? null,
+      documentType: storedDocType,
+      status: nextStatus,
+      environment: dlStatus.environment,
+      isSandbox,
+      documentFetched: true,
+      photoFetched: photoMeta.photoFetched,
+      photoByteLength: photoMeta.photoByteLength,
+      authenticatedAt,
+      verifiedAt,
+    };
+
+    // Sandbox verification NEVER sets production identitySubmittedAt or approves KYC.
+    await this.prisma.companionKYC.upsert?.({
+      where: { companionId },
+      update: {
+        identityDocumentType: storedDocType === 'DRIVING_LICENSE' ? 'DRIVING_LICENCE' : storedDocType,
+        ...(!isSandbox ? { identitySubmittedAt: new Date() } : {}),
+        declarationConsents: { ...consents, digilocker: doneMeta },
+      },
+      create: {
+        companionId,
+        identityDocumentType: storedDocType === 'DRIVING_LICENSE' ? 'DRIVING_LICENCE' : storedDocType,
+        ...(!isSandbox ? { identitySubmittedAt: new Date() } : {}),
+        declarationConsents: { digilocker: doneMeta },
+      },
+    });
+
+    return {
+      provider: dlStatus.provider,
+      environment: dlStatus.environment,
+      isSandbox,
+      documentType: storedDocType,
+      verificationId: dlStatus.verificationId,
+      referenceId: doneMeta.referenceId,
+      status: nextStatus,
+      verified: !isSandbox,
+      sandboxVerified: isSandbox,
+      documentFetched: true,
+      photoFetched: photoMeta.photoFetched,
+      photoByteLength: photoMeta.photoByteLength,
+      authenticatedAt,
+      verifiedAt,
+      message: isSandbox
+        ? `Your ${storedDocType} was verified via DigiLocker in test mode. Test verification does not approve live KYC.`
+        : `Your ${storedDocType} has been securely verified via DigiLocker.`,
+    };
+  }
+
+  // ─── POST /companion/kyc/photo-match ─────────────────────────────────────────
+  // Matches public profile/gallery photos (up to 9 gallery + cover) against the
+  // single private live selfie. A mismatch, retake, or unconfigured provider
+  // NEVER resets Aadhaar KYC.
+  async evaluatePhotoMatch(companionId: string) {
+    const [companion, kyc] = await Promise.all([
+      this.prisma.companion.findUnique({
+        where: { id: companionId },
+        include: { galleryPhotos: { orderBy: { sortOrder: 'asc' } } },
+      }),
+      this.prisma.companionKYC.findUnique({ where: { companionId } }),
+    ]);
+    const aadhaarKycDone = Boolean(kyc?.identitySubmittedAt);
+    const liveSelfieSaved = Boolean(kyc?.selfieImageUrl || kyc?.selfieSubmittedAt);
+
+    const candidates: Array<{ url: string; kind: 'profile' | 'gallery' }> = [];
+    const seen = new Set<string>();
+    if (companion?.photoUrl && !seen.has(companion.photoUrl)) {
+      seen.add(companion.photoUrl);
+      candidates.push({ url: companion.photoUrl, kind: 'profile' });
+    }
+    for (const gp of (companion?.galleryPhotos || []).slice(0, 9)) {
+      const url = typeof gp === 'string' ? gp : gp?.url;
+      if (url && !seen.has(url)) {
+        seen.add(url);
+        candidates.push({ url, kind: 'gallery' });
+      }
+    }
+    const publicPhotoCount = candidates.length;
+
+    if (!liveSelfieSaved || publicPhotoCount === 0) {
+      return {
+        matched: false,
+        status: 'not_ready' as const,
+        provider: 'none',
+        aadhaarKycDone,
+        liveSelfieSaved,
+        publicPhotoCount,
+        matchedCount: 0,
+        mismatchCount: 0,
+        manualReviewCount: 0,
+        photos: [],
+        repeatAadhaarRequired: false,
+        message: !liveSelfieSaved
+          ? 'Complete your one-time private live selfie before photo match.'
+          : 'Upload your profile photo or gallery photos (up to 9) to run photo match.',
+      };
+    }
+
+    const batch = this.faceVerification && kyc?.selfieImageUrl
+      ? await this.faceVerification.comparePhotosAgainstSelfie(kyc.selfieImageUrl, candidates)
+      : {
+          configured: false,
+          provider: 'manual_review',
+          photos: candidates.map((c) => ({
+            ...c,
+            status: 'manual_review' as const,
+            similarity: null,
+            reason:
+              'Automated face-match provider is not configured yet. Queued for manual review against your private selfie.',
+          })),
+        };
+
+    const matchedCount = batch.photos.filter((p) => p.status === 'matched').length;
+    const mismatchCount = batch.photos.filter(
+      (p) => p.status === 'mismatch' || p.status === 'no_face',
+    ).length;
+    const manualReviewCount = batch.photos.filter((p) => p.status === 'manual_review').length;
+
+    let status: 'matched' | 'retake_required' | 'manual_review' = 'manual_review';
+    let message =
+      'Automated face-match provider is not configured yet. Your public photos are queued for manual review against your private selfie. You do NOT need to repeat Aadhaar KYC.';
+
+    if (mismatchCount > 0) {
+      status = 'retake_required';
+      message = `${mismatchCount} photo(s) need retake or manual review. You do NOT need to repeat Aadhaar KYC.`;
+    } else if (batch.configured && matchedCount === batch.photos.length && batch.photos.length > 0) {
+      status = 'matched';
+      message = 'All public profile and gallery photos match your private live selfie.';
+    } else if (manualReviewCount > 0 && batch.configured) {
+      status = 'manual_review';
+      message = `${manualReviewCount} photo(s) are queued for manual review against your private selfie. You do NOT need to repeat Aadhaar KYC.`;
+    }
+
+    return {
+      matched: status === 'matched',
+      status,
+      provider: batch.provider,
+      aadhaarKycDone,
+      liveSelfieSaved,
+      publicPhotoCount,
+      matchedCount,
+      mismatchCount,
+      manualReviewCount,
+      photos: batch.photos,
+      repeatAadhaarRequired: false,
+      message,
+    };
+  }
+
   // ─── POST /companion/kyc/government-id ───────────────────────────────────────
   // GovernmentIDUploadScreen — uploads ID docs
   async submitGovernmentId(companionId: string, dto: SubmitGovernmentIdDto) {
@@ -161,14 +765,31 @@ export class KycService {
   }
 
   // ─── POST /companion/kyc/selfie ───────────────────────────────────────────────
-  // SelfieCaptureScreen / LivenessDetectionScreen
+  // SelfieCaptureScreen / LivenessDetectionScreen (private face record, never public)
   async submitSelfie(companionId: string, dto: SubmitSelfieDto) {
     await this.prisma.companionKYC.upsert({
       where: { companionId },
       update: { selfieImageUrl: dto.imageUrl, selfieVideoUrl: dto.videoUrl, selfieSubmittedAt: new Date() },
       create: { companionId, selfieImageUrl: dto.imageUrl, selfieVideoUrl: dto.videoUrl, selfieSubmittedAt: new Date() },
     });
-    return { success: true, onboardingStatus: await this.progressEngine.getOnboardingStatus(companionId), message: 'Selfie submitted for liveness verification.' };
+    const livenessCheck = this.faceVerification
+      ? await this.faceVerification.verifyLiveSelfieLiveness(dto.imageUrl)
+      : {
+          configured: false,
+          provider: 'manual_review',
+          status: 'manual_review' as const,
+          isLive: null,
+          singleFace: null,
+          livenessScore: null,
+          faceTemplateId: null,
+          message: 'Private selfie saved for manual liveness review.',
+        };
+    return {
+      success: true,
+      onboardingStatus: await this.progressEngine.getOnboardingStatus(companionId),
+      livenessCheck,
+      message: livenessCheck.message,
+    };
   }
 
   // ─── POST /companion/kyc/address ─────────────────────────────────────────────
@@ -300,6 +921,15 @@ export class KycService {
   // BankAccountVerificationScreen
   async verifyBank(companionId: string, dto: VerifyBankDto) {
     void dto;
+    const allowSimulatedBankVerify =
+      process.env.ALLOW_SIMULATED_PAYMENTS === 'true' &&
+      process.env.NODE_ENV !== 'production';
+    if (!allowSimulatedBankVerify) {
+      throw new ServiceUnavailableException(
+        'Bank account verification provider is not configured. Your account remains pending verification.',
+      );
+    }
+
     await this.prisma.companionKYC.update({
       where: { companionId },
       data: {
@@ -312,7 +942,7 @@ export class KycService {
       success: true,
       onboardingStatus,
       bankVerified: true,
-      message: 'Bank account verification confirmed.',
+      message: 'Bank account verification confirmed (local sandbox mode).',
     };
   }
 
