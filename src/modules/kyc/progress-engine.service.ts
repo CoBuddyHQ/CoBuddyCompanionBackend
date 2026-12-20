@@ -145,8 +145,8 @@ export class ProgressEngineService {
     // 18. PAN Tax details
     checkModule('pan', !!(kyc.maskedPan));
 
-    // 19. Bank account verification
-    checkModule('bank', !!(kyc.maskedBankAccount && kyc.bankVerified));
+    // 19. Bank account details submitted (keeps kyc.bankVerified strictly false until penny-drop / manual verification)
+    checkModule('bank', !!(kyc.maskedBankAccount && (kyc.bankIfsc || kyc.bankVerified)));
 
     // 20. UPI (optional, never blocks progress)
     checkModule('upi', true);
@@ -165,7 +165,7 @@ export class ProgressEngineService {
       resumeRoute = 'CPN_036_GovernmentIDType';
     } else if (firstPendingId === 'selfie' && (kyc.selfieImageUrl || kyc.selfieSubmittedAt) && !kyc.selfieVideoUrl) {
       resumeRoute = 'CPN_039_LivenessDetection';
-    } else if (firstPendingId === 'bank' && kyc.maskedBankAccount && !kyc.bankVerified) {
+    } else if (firstPendingId === 'bank' && kyc.maskedBankAccount && !kyc.bankIfsc && !kyc.bankVerified) {
       resumeRoute = 'CPN_043_BankAccountVerification';
     }
 
