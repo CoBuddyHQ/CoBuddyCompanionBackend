@@ -90,61 +90,66 @@ describe('InternalService public profile contract', () => {
   });
 
   it('enforces weekly schedules, vacation, date overrides, and active booking conflicts in getCompanionAvailability', async () => {
-    const prisma = {
-      companion: {
-        findFirst: jest.fn().mockResolvedValue({
-          id: 'comp-shyam',
-          hourlyRate: 799,
-          sessionDuration: 90,
-          isAvailable: true,
-          isOnline: true,
-          weeklySchedules: [
-            { day: 'Sat', active: true, times: '09:00 AM - 02:00 PM' },
-            { day: 'Thu', active: false, times: '10:00 AM - 06:00 PM' },
-          ],
-          customSlots: [],
-          dateOverrides: [
-            { id: 'ov-1', startDate: '2026-12-26', endDate: '2026-12-26', fullDay: true, reason: 'Leave' },
-          ],
-          vacationMode: { enabled: true, awayFrom: '2026-12-20', returnOn: '2026-12-21' },
-          categories: [{ category: 'movies' }],
-        }),
-      },
-      session: {
-        findMany: jest.fn().mockResolvedValue([
-          {
-            id: 'sess-1',
-            // 2026-12-19 10:00 AM IST = 04:30 UTC
-            scheduledStart: new Date('2026-12-19T04:30:00.000Z'),
-            scheduledEnd: new Date('2026-12-19T05:30:00.000Z'),
-          },
-        ]),
-      },
-      bookingRequest: {
-        findMany: jest.fn().mockResolvedValue([]),
-      },
-    };
-    const service = new InternalService(prisma as any, {} as any);
-    const res = await service.getCompanionAvailability('comp-shyam', {
-      startDate: '2026-12-17', // Thursday -> Sat is 2026-12-19, Vacation is 20-21, blocked override is 26
-      days: 10,
-      durationHours: 1,
-    });
+    jest.useFakeTimers().setSystemTime(new Date('2026-12-17T00:00:00.000Z'));
+    try {
+      const prisma = {
+        companion: {
+          findFirst: jest.fn().mockResolvedValue({
+            id: 'comp-shyam',
+            hourlyRate: 799,
+            sessionDuration: 90,
+            isAvailable: true,
+            isOnline: true,
+            weeklySchedules: [
+              { day: 'Sat', active: true, times: '09:00 AM - 02:00 PM' },
+              { day: 'Thu', active: false, times: '10:00 AM - 06:00 PM' },
+            ],
+            customSlots: [],
+            dateOverrides: [
+              { id: 'ov-1', startDate: '2026-12-26', endDate: '2026-12-26', fullDay: true, reason: 'Leave' },
+            ],
+            vacationMode: { enabled: true, awayFrom: '2026-12-20', returnOn: '2026-12-21' },
+            categories: [{ category: 'movies' }],
+          }),
+        },
+        session: {
+          findMany: jest.fn().mockResolvedValue([
+            {
+              id: 'sess-1',
+              // 2026-12-19 10:00 AM IST = 04:30 UTC
+              scheduledStart: new Date('2026-12-19T04:30:00.000Z'),
+              scheduledEnd: new Date('2026-12-19T05:30:00.000Z'),
+            },
+          ]),
+        },
+        bookingRequest: {
+          findMany: jest.fn().mockResolvedValue([]),
+        },
+      };
+      const service = new InternalService(prisma as any, {} as any);
+      const res = await service.getCompanionAvailability('comp-shyam', {
+        startDate: '2026-12-17', // Thursday -> Sat is 2026-12-19, Vacation is 20-21, blocked override is 26
+        days: 10,
+        durationHours: 1,
+      });
 
-    const thu = res.days.find((d) => d.date === '2026-12-17');
-    const satBooked = res.days.find((d) => d.date === '2026-12-19');
-    const vacDay = res.days.find((d) => d.date === '2026-12-20');
-    const blockedDay = res.days.find((d) => d.date === '2026-12-26');
+      const thu = res.days.find((d) => d.date === '2026-12-17');
+      const satBooked = res.days.find((d) => d.date === '2026-12-19');
+      const vacDay = res.days.find((d) => d.date === '2026-12-20');
+      const blockedDay = res.days.find((d) => d.date === '2026-12-26');
 
-    expect(thu?.status).toBe('day_off');
-    expect(satBooked?.status).toBe('available');
-    const slot10am = satBooked?.slots.find((s) => s.time === '10:00 AM');
-    const slot11am = satBooked?.slots.find((s) => s.time === '11:00 AM');
-    expect(slot10am?.available).toBe(false);
-    expect(slot10am?.reason).toBe('Already booked');
-    expect(slot11am?.available).toBe(true);
-    expect(vacDay?.status).toBe('vacation');
-    expect(blockedDay?.status).toBe('blocked_date');
+      expect(thu?.status).toBe('day_off');
+      expect(satBooked?.status).toBe('available');
+      const slot10am = satBooked?.slots.find((s) => s.time === '10:00 AM');
+      const slot11am = satBooked?.slots.find((s) => s.time === '11:00 AM');
+      expect(slot10am?.available).toBe(false);
+      expect(slot10am?.reason).toBe('Already booked');
+      expect(slot11am?.available).toBe(true);
+      expect(vacDay?.status).toBe('vacation');
+      expect(blockedDay?.status).toBe('blocked_date');
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('exposes a companion who went live via availability as online', () => {
