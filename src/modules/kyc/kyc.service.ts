@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException, ConflictException, ServiceUnavailableException, Optional } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, BadRequestException, ConflictException, ServiceUnavailableException, Optional } from '@nestjs/common';
 import * as crypto from 'crypto';
 import { Category } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -11,6 +11,8 @@ import { BasicDetailsDto, SaveDeclarationDto, SubmitGovernmentIdDto, UpdateGover
 
 @Injectable()
 export class KycService {
+  private readonly logger = new Logger(KycService.name);
+
   constructor(
     private prisma: PrismaService,
     private progressEngine: ProgressEngineService,
@@ -246,23 +248,68 @@ export class KycService {
     );
 
     if (result.verified) {
-      await this.prisma.companionKYC.upsert?.({
-        where: { companionId },
-        update: {
-          identityDocumentType: dto.documentType,
-          identitySubmittedAt: new Date(),
-        },
-        create: {
-          companionId,
-          identityDocumentType: dto.documentType,
-          identitySubmittedAt: new Date(),
-        },
-      });
+      const isNonProdResult = result.isDemo || result.environment === 'sandbox';
+      if (isNonProdResult) {
+        const existingRecord = await this.prisma.companionKYC.findUnique?.({
+          where: { companionId },
+          select: { declarationConsents: true },
+        });
+        const consents = ((existingRecord as any)?.declarationConsents as Record<string, any>) || {};
+        await this.prisma.companionKYC.upsert?.({
+          where: { companionId },
+          update: {
+            identityDocumentType: dto.documentType,
+            declarationConsents: {
+              ...consents,
+              govtIdSandbox: {
+                provider: result.provider,
+                environment: result.environment,
+                isDemo: result.isDemo,
+                documentType: dto.documentType,
+                maskedId,
+                status: result.isDemo ? 'VERIFIED_DEMO' : 'VERIFIED_SANDBOX',
+                verifiedAt: new Date().toISOString(),
+              },
+            },
+          },
+          create: {
+            companionId,
+            identityDocumentType: dto.documentType,
+            declarationConsents: {
+              govtIdSandbox: {
+                provider: result.provider,
+                environment: result.environment,
+                isDemo: result.isDemo,
+                documentType: dto.documentType,
+                maskedId,
+                status: result.isDemo ? 'VERIFIED_DEMO' : 'VERIFIED_SANDBOX',
+                verifiedAt: new Date().toISOString(),
+              },
+            },
+          },
+        });
+      } else {
+        await this.prisma.companionKYC.upsert?.({
+          where: { companionId },
+          update: {
+            identityDocumentType: dto.documentType,
+            identitySubmittedAt: new Date(),
+          },
+          create: {
+            companionId,
+            identityDocumentType: dto.documentType,
+            identitySubmittedAt: new Date(),
+          },
+        });
+      }
       const onboardingStatus = await this.progressEngine.getOnboardingStatus?.(companionId);
       return {
         ...result,
-        idVerified: true,
-        kycStatusLabel: onboardingStatus?.kycStatusLabel ?? 'KYC Done · Selfie pending',
+        idVerified: !isNonProdResult,
+        sandboxVerified: isNonProdResult,
+        kycStatusLabel: isNonProdResult
+          ? `${result.isDemo ? 'Demo' : 'Sandbox'} verified (does not approve live KYC)`
+          : (onboardingStatus?.kycStatusLabel ?? 'KYC Done · Selfie pending'),
         onboardingStatus,
       };
     }
@@ -320,26 +367,70 @@ export class KycService {
       dto.otp.trim(),
     );
 
+    const isNonProdResult = result.isDemo || result.environment === 'sandbox';
     if (result.verified) {
-      await this.prisma.companionKYC.upsert?.({
-        where: { companionId },
-        update: {
-          identityDocumentType: 'AADHAAR',
-          identitySubmittedAt: new Date(),
-        },
-        create: {
-          companionId,
-          identityDocumentType: 'AADHAAR',
-          identitySubmittedAt: new Date(),
-        },
-      });
+      if (isNonProdResult) {
+        const existingRecord = await this.prisma.companionKYC.findUnique?.({
+          where: { companionId },
+          select: { declarationConsents: true },
+        });
+        const consents = ((existingRecord as any)?.declarationConsents as Record<string, any>) || {};
+        await this.prisma.companionKYC.upsert?.({
+          where: { companionId },
+          update: {
+            identityDocumentType: 'AADHAAR',
+            declarationConsents: {
+              ...consents,
+              govtIdSandbox: {
+                provider: result.provider,
+                environment: result.environment,
+                isDemo: result.isDemo,
+                documentType: 'AADHAAR',
+                status: result.isDemo ? 'VERIFIED_DEMO' : 'VERIFIED_SANDBOX',
+                verifiedAt: new Date().toISOString(),
+              },
+            },
+          },
+          create: {
+            companionId,
+            identityDocumentType: 'AADHAAR',
+            declarationConsents: {
+              govtIdSandbox: {
+                provider: result.provider,
+                environment: result.environment,
+                isDemo: result.isDemo,
+                documentType: 'AADHAAR',
+                status: result.isDemo ? 'VERIFIED_DEMO' : 'VERIFIED_SANDBOX',
+                verifiedAt: new Date().toISOString(),
+              },
+            },
+          },
+        });
+      } else {
+        await this.prisma.companionKYC.upsert?.({
+          where: { companionId },
+          update: {
+            identityDocumentType: 'AADHAAR',
+            identitySubmittedAt: new Date(),
+          },
+          create: {
+            companionId,
+            identityDocumentType: 'AADHAAR',
+            identitySubmittedAt: new Date(),
+          },
+        });
+      }
     }
 
     const onboardingStatus = await this.progressEngine.getOnboardingStatus?.(companionId);
     return {
       ...result,
-      idVerified: result.verified,
-      kycStatusLabel: onboardingStatus?.kycStatusLabel ?? 'KYC Done · Selfie pending',
+      idVerified: result.verified && !isNonProdResult,
+      sandboxVerified: result.verified && isNonProdResult,
+      kycStatusLabel:
+        result.verified && isNonProdResult
+          ? `${result.isDemo ? 'Demo' : 'Sandbox'} verified (does not approve live KYC)`
+          : (onboardingStatus?.kycStatusLabel ?? 'KYC Done · Selfie pending'),
       onboardingStatus,
     };
   }
@@ -761,7 +852,41 @@ export class KycService {
         identitySubmittedAt: new Date(),
       },
     });
-    return { success: true, onboardingStatus: await this.progressEngine.getOnboardingStatus(companionId), message: 'Government ID submitted for verification.' };
+    let adminSynced = false;
+    if (this.internalBridgeService) {
+      try {
+        const [comp, kyc] = await Promise.all([
+          this.prisma.companion.findUnique({ where: { id: companionId } }),
+          this.prisma.companionKYC.findUnique({ where: { companionId } }),
+        ]);
+        const fullName = comp?.displayName || 'Companion';
+        const firstName = kyc?.legalFirstName || fullName.split(/\s+/)[0] || 'Companion';
+        const lastName = kyc?.legalLastName || fullName.split(/\s+/).slice(1).join(' ') || '';
+        await this.internalBridgeService.syncVerificationCaseToAdmin({
+          applicantId: companionId,
+          applicantType: 'COMPANION',
+          applicantName: comp?.displayName || `${firstName} ${lastName}`.trim(),
+          applicantPhone: comp?.phone,
+          cityName: comp?.city || undefined,
+          documentType: dto.documentType || 'AADHAAR',
+          idDocumentUrl: dto.frontUrl,
+          selfieUrl: kyc?.selfieImageUrl || '',
+          backgroundDeclarationUrl: (kyc?.declarationConsents as any)?.declarationUrl || '',
+          status: 'PENDING_MANUAL_REVIEW',
+        });
+        adminSynced = true;
+      } catch (err: any) {
+        this.logger.warn(`Admin verification queue sync failed after ID photo upload (${companionId}): ${err?.message || 'unknown error'}`);
+      }
+    }
+    return {
+      success: true,
+      adminSynced,
+      onboardingStatus: await this.progressEngine.getOnboardingStatus(companionId),
+      message: adminSynced
+        ? 'Government ID submitted and sent to Admin for review.'
+        : 'Government ID submitted for verification (Admin review sync pending).',
+    };
   }
 
   // ─── POST /companion/kyc/selfie ───────────────────────────────────────────────
@@ -1063,39 +1188,59 @@ export class KycService {
     });
 
     // S2S Sync to Admin Verification Queue & Companion Applications pipeline
+    const adminSync = {
+      verificationQueue: false,
+      applicationPipeline: false,
+    };
     if (this.internalBridgeService) {
-      this.prisma.companion.findUnique({ where: { id: companionId } }).then((comp) => {
+      try {
+        const comp = await this.prisma.companion.findUnique({ where: { id: companionId } });
         const fullName = comp?.displayName || 'Companion';
         const nameParts = fullName.trim().split(/\s+/);
         const firstName = kyc.legalFirstName || nameParts[0] || 'Companion';
         const lastName = kyc.legalLastName || nameParts.slice(1).join(' ') || 'Partner';
 
-        this.internalBridgeService?.syncVerificationCaseToAdmin({
-          applicantId: companionId,
-          applicantType: 'COMPANION',
-          applicantName: comp?.displayName || `${firstName} ${lastName}`,
-          applicantPhone: comp?.phone,
-          cityName: comp?.city || 'Bengaluru',
-          documentType: kyc.identityDocumentType || 'AADHAAR',
-          idDocumentUrl: kyc.identityDocumentUrl || '',
-          selfieUrl: kyc.selfieImageUrl || '',
-          backgroundDeclarationUrl: (kyc.declarationConsents as any)?.declarationUrl || '',
-          status: 'PENDING_MANUAL_REVIEW',
-        }).catch(() => {});
+        try {
+          await this.internalBridgeService.syncVerificationCaseToAdmin({
+            applicantId: companionId,
+            applicantType: 'COMPANION',
+            applicantName: comp?.displayName || `${firstName} ${lastName}`,
+            applicantPhone: comp?.phone,
+            cityName: comp?.city || 'Bengaluru',
+            documentType: kyc.identityDocumentType || 'AADHAAR',
+            idDocumentUrl: kyc.identityDocumentUrl || '',
+            selfieUrl: kyc.selfieImageUrl || '',
+            backgroundDeclarationUrl: (kyc.declarationConsents as any)?.declarationUrl || '',
+            status: 'PENDING_MANUAL_REVIEW',
+          });
+          adminSync.verificationQueue = true;
+        } catch (err: any) {
+          this.logger.warn(`Admin verification queue sync failed for companion ${companionId}: ${err?.message || 'unknown error'}`);
+        }
 
-        this.internalBridgeService?.syncCompanionApplicationToAdmin({
-          companionId,
-          firstName,
-          lastName,
-          phone: comp?.phone || '',
-          email: comp?.email || undefined,
-          cityName: comp?.city || 'Bengaluru',
-          applicationStatus: 'PENDING',
-        }).catch(() => {});
-      }).catch(() => {});
+        try {
+          await this.internalBridgeService.syncCompanionApplicationToAdmin({
+            companionId,
+            firstName,
+            lastName,
+            phone: comp?.phone || '',
+            email: comp?.email || undefined,
+            cityName: comp?.city || 'Bengaluru',
+            applicationStatus: 'PENDING',
+          });
+          adminSync.applicationPipeline = true;
+        } catch (err: any) {
+          this.logger.warn(`Admin application pipeline sync failed for companion ${companionId}: ${err?.message || 'unknown error'}`);
+        }
+      } catch (err: any) {
+        this.logger.warn(`Failed loading companion for Admin KYC sync (${companionId}): ${err?.message || 'unknown error'}`);
+      }
     }
 
-    return { success: true, onboardingStatus: await this.progressEngine.getOnboardingStatus(companionId),
+    return {
+      success: true,
+      adminSync,
+      onboardingStatus: await this.progressEngine.getOnboardingStatus(companionId),
       message: 'Your application has been submitted for review. We will notify you within 2–3 business days.',
       submittedAt: new Date().toISOString(),
     };

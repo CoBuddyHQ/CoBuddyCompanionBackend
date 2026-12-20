@@ -1062,11 +1062,19 @@ export class InternalService {
     if (!companion) throw new NotFoundException('Companion not found');
 
     const isApproved = payload.status === 'approved';
+    const targetVerificationStatus = isApproved ? 'approved' : 'rejected';
+    const targetProfileStatus = isApproved ? 'published' : 'draft';
+    if (
+      companion.verificationStatus === targetVerificationStatus &&
+      companion.profileStatus === targetProfileStatus
+    ) {
+      return { success: true, alreadySynced: true, companion };
+    }
     const updated = await this.prisma.companion.update({
       where: { id: companionId },
       data: {
-        verificationStatus: isApproved ? 'approved' : 'rejected',
-        profileStatus: isApproved ? 'published' : 'draft',
+        verificationStatus: targetVerificationStatus,
+        profileStatus: targetProfileStatus,
       },
     });
 

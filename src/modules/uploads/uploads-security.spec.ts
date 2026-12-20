@@ -11,10 +11,17 @@ describe('private upload boundary', () => {
     });
   });
 
-  it('blocks production private uploads until protected storage is implemented', async () => {
-    const service = new UploadsService({} as any, { get: (name: string) => name === 'NODE_ENV' ? 'production' : undefined } as any);
-    const file = { originalname: 'test.png', mimetype: 'image/png', buffer: Buffer.from('89504e470d0a1a0a', 'hex') } as Express.Multer.File;
-    await expect(service.uploadFile('owner', file, 'kyc_identity')).rejects.toThrow('Private document storage');
+  it('persists production private uploads to owner-scoped PostgreSQL BYTEA storage when disk is read-only', async () => {
+    const create = jest.fn().mockResolvedValue({ id: 'priv-1' });
+    const prisma = { uploadedFile: { create } };
+    const service = new UploadsService(prisma as any, { get: (name: string) => name === 'NODE_ENV' ? 'production' : undefined } as any);
+    jest.spyOn(service as any, 'saveLocally').mockRejectedValueOnce(new Error('EROFS: read-only file system'));
+    const file = { originalname: 'test.png', mimetype: 'image/png', size: 8, buffer: Buffer.from('89504e470d0a1a0a', 'hex') } as Express.Multer.File;
+    const res = await service.uploadFile('owner', file, 'kyc_identity');
+    expect(res.key).toMatch(/^private\/companions\/owner\/kyc_identity\//);
+    expect(res.url).toMatch(/^\/api\/v1\/companion\/uploads\/files\//);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(create.mock.calls[0][0].data.data).toBeInstanceOf(Uint8Array);
   });
 
   it.each(['YOUR_CLOUDINARY_API_SECRET', ' replace-me ', 'PLACEHOLDER', 'your-key', 'example'])('rejects the placeholder %s for public uploads in production', async (placeholder) => {
@@ -48,6 +55,29 @@ describe('private upload boundary', () => {
     expect(savedData).toBeInstanceOf(Uint8Array);
     expect(savedData.byteOffset).toBe(0);
     expect(savedData.byteLength).toBe(8);
+  });
+
+  it('falls back to persistent DB storage when Cloudinary secret is blank (incomplete config)', async () => {
+    const create = jest.fn().mockResolvedValue({ id: 'up-2' });
+    const prisma = { uploadedFile: { create } };
+    const cfg: Record<string, string> = {
+      NODE_ENV: 'production',
+      CLOUDINARY_CLOUD_NAME: 'dzosfpdot',
+      CLOUDINARY_API_KEY: '123456789012345',
+      CLOUDINARY_API_SECRET: '',
+    };
+    const service = new UploadsService(prisma as any, { get: (name: string) => cfg[name] } as any);
+    jest.spyOn(service as any, 'saveLocally').mockRejectedValueOnce(new Error('EROFS: read-only file system'));
+    const file = { originalname: 'photo.png', mimetype: 'image/png', size: 8, buffer: Buffer.from('89504e470d0a1a0a', 'hex') } as Express.Multer.File;
+    const req = {
+      headers: {
+        'x-forwarded-host': 'cobuddy-companion-api-avinash-huhdawdkgjhedsgy.indiasouthcentral-01.azurewebsites.net',
+        'x-forwarded-proto': 'https',
+      },
+    };
+    const res = await service.uploadFile('owner', file, 'profile_photo', req);
+    expect(res.url).toMatch(/^https:\/\/cobuddy-companion-api-avinash-huhdawdkgjhedsgy\.indiasouthcentral-01\.azurewebsites\.net\/uploads\/public\//);
+    expect(create).toHaveBeenCalledTimes(1);
   });
 
   it('guards missing createdAt in streamPublicMedia without crashing', async () => {

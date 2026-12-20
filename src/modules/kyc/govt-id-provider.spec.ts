@@ -133,9 +133,15 @@ describe('Govt-ID provider verification guards', () => {
     });
     expect(ok).toMatchObject({
       verified: true,
+      idVerified: false,
+      sandboxVerified: true,
       isDemo: true,
-      kycStatusLabel: 'KYC Done · Selfie pending',
+      kycStatusLabel: 'Demo verified (does not approve live KYC)',
     });
+    const calls = prisma.companionKYC.upsert.mock.calls;
+    const upsertCall = calls[calls.length - 1]?.[0];
+    expect(upsertCall?.update?.identitySubmittedAt).toBeUndefined();
+    expect(upsertCall?.create?.identitySubmittedAt).toBeUndefined();
   });
 
   it('never enables demo adapter in production NODE_ENV', async () => {
@@ -196,5 +202,35 @@ describe('Govt-ID provider verification guards', () => {
     expect(status.liveSelfieSaved).toBe(false);
     expect(status.kycApproved).toBe(false);
     expect(status.kycStatusLabel).toBe('KYC Done · Selfie pending');
+  });
+
+  it('distinguishes Admin review pending from photo match under review when submitted', async () => {
+    const engine = new ProgressEngineService({
+      companion: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'comp-1',
+          termsAccepted: true,
+          profileStatus: 'submitted',
+          verificationStatus: 'pending_review',
+          photoUrl: 'https://example.test/cover.jpg',
+          galleryPhotos: [],
+          categories: [],
+          languages: [],
+          serviceAreas: [],
+        }),
+      },
+      companionKYC: {
+        findUnique: jest.fn().mockResolvedValue({
+          identityDocumentType: 'AADHAAR',
+          identitySubmittedAt: new Date('2026-12-16T10:00:00Z'),
+          selfieImageUrl: 'https://example.test/selfie.jpg',
+          selfieSubmittedAt: new Date('2026-12-16T10:05:00Z'),
+        }),
+      },
+    } as any);
+    const status = await engine.getOnboardingStatus('comp-1');
+    expect(status.idVerified).toBe(true);
+    expect(status.kycApproved).toBe(false);
+    expect(status.kycStatusLabel).toBe('KYC Submitted · Admin review pending');
   });
 });

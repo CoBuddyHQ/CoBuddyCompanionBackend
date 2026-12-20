@@ -21,12 +21,16 @@ export class UploadsService {
     const cloudName = String(this.config.get('CLOUDINARY_CLOUD_NAME') || '').trim();
     const apiKey = String(this.config.get('CLOUDINARY_API_KEY') || '').trim();
     const apiSecret = String(this.config.get('CLOUDINARY_API_SECRET') || '').trim();
-    const isPlaceholder = (val: string) =>
-      !val || /^(YOUR[_-]|REPLACE[_-]|PLACEHOLDER|<|changeme|example)/i.test(val);
-    if ((cloudName || apiKey || apiSecret) && (isPlaceholder(cloudName) || isPlaceholder(apiKey) || isPlaceholder(apiSecret))) {
+    const isExplicitPlaceholder = (val: string) =>
+      /^(YOUR[_-]|REPLACE[_-]|PLACEHOLDER|<|changeme|example)/i.test(val);
+    const hasAllCloudinary = Boolean(cloudName && apiKey && apiSecret);
+    const hasAnyPlaceholder =
+      (cloudName && isExplicitPlaceholder(cloudName)) ||
+      (apiKey && isExplicitPlaceholder(apiKey)) ||
+      (apiSecret && isExplicitPlaceholder(apiSecret));
+    if (hasAnyPlaceholder) {
       this.hasInvalidCloudinaryPlaceholder = true;
-    }
-    if (!isPlaceholder(cloudName) && !isPlaceholder(apiKey) && !isPlaceholder(apiSecret)) {
+    } else if (hasAllCloudinary) {
       cloudinary.config({
         cloud_name: cloudName,
         api_key: apiKey,
@@ -34,6 +38,10 @@ export class UploadsService {
       });
       this.isCloudinaryConfigured = true;
       this.logger.log(`Cloudinary configured for ${cloudName}`);
+    } else if (cloudName || apiKey || apiSecret) {
+      this.logger.warn(
+        'Incomplete Cloudinary credentials detected; falling back to persistent database media storage (matching Customer backend).',
+      );
     }
   }
 
@@ -76,14 +84,20 @@ export class UploadsService {
     if (!file) throw new BadRequestException('No file provided');
     const isPrivate = !['profile_photo', 'gallery', 'chat_media'].includes(category);
     validateUpload(file, !isPrivate);
-    if (isPrivate && this.config.get('NODE_ENV') === 'production') {
-      throw new ServiceUnavailableException('Private document storage is not configured');
+    if (isPrivate) {
+      // Private KYC/evidence uploads are persisted under private/ with PostgreSQL BYTEA fallback
+      // and served strictly through owner-scoped streamPrivateFile (Cache-Control: private, no-store).
+      const hasExplicitSecretGap = this.hasInvalidCloudinaryPlaceholder;
+      if (this.config.get('NODE_ENV') === 'production' && hasExplicitSecretGap) {
+        this.logger.warn('Ignoring placeholder Cloudinary config for private DB-backed upload.');
+      }
     }
     const hasAwsStorage = Boolean(
       this.config.get('AWS_ACCESS_KEY_ID') && this.config.get('AWS_SECRET_ACCESS_KEY'),
     );
     const resolvedOrigin = this.resolveRequestOrigin(req);
     if (
+      !isPrivate &&
       this.config.get('NODE_ENV') === 'production' &&
       (this.hasInvalidCloudinaryPlaceholder ||
         (!this.isCloudinaryConfigured && !hasAwsStorage && !resolvedOrigin))
@@ -153,7 +167,11 @@ export class UploadsService {
 
     if (isPrivate) {
       finalKey = `private/${fileKey}`;
-      await this.saveLocally(file, finalKey);
+      try {
+        await this.saveLocally(file, finalKey);
+      } catch (diskErr: any) {
+        this.logger.warn(`Disk write failed for private upload (${finalKey}); relying on DB persistence: ${diskErr?.message || diskErr}`);
+      }
       url = `/api/v1/companion/uploads/files/${uploadId}`;
       storedLocal = true;
     } else {

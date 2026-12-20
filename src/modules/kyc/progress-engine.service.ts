@@ -196,6 +196,10 @@ export class ProgressEngineService {
         : kycApproved
           ? 'matched'
           : 'manual_review';
+    const isAwaitingAdminReview =
+      verificationStatus === 'pending_review' ||
+      actualProfileStatus === 'submitted' ||
+      actualProfileStatus === 'under_review';
     const kycStatusLabel = kycApproved
       ? 'KYC Done · Approved'
       : verificationStatus === 'rejected'
@@ -206,7 +210,9 @@ export class ProgressEngineService {
             ? 'KYC Done · Selfie pending'
             : !hasPublicPhotos
               ? 'KYC Done · Add profile & gallery photos'
-              : 'KYC Done · Photo match under review';
+              : isAwaitingAdminReview
+                ? 'KYC Submitted · Admin review pending'
+                : 'KYC Done · Photo match under review';
     const pendingReviewReason = kycApproved
       ? null
       : verificationStatus === 'rejected'
@@ -217,7 +223,9 @@ export class ProgressEngineService {
             ? 'KYC Done · Selfie pending. Complete your one-time private live selfie.'
             : !hasPublicPhotos
               ? 'Upload your profile photo (and up to 9 gallery photos) for photo match.'
-              : 'Photos are queued for manual review against your private selfie (no repeat Aadhaar KYC required).';
+              : isAwaitingAdminReview
+                ? 'Your identity and selfie are submitted and awaiting Admin final review.'
+                : 'Photos are queued for manual review against your private selfie (no repeat Aadhaar KYC required).';
 
     return {
       profile: companion,
