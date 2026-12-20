@@ -351,3 +351,13 @@ npm run lint
   * `streamPrivateFile` and `streamPublicMedia` query metadata first (avoiding unnecessary `BYTEA` reads), add `ETag`/`304` caching, use async filesystem calls, and configure `pg.Pool` (`DB_POOL_MAX`, default `25`).
 * **FCM Push Dispatch**: Wired `FcmService` into `NotificationsGateway.emitNotification()` with high-priority Android/APNs payloads across 7 notification channels, safe `data` stringification, and automatic stale token pruning. Set `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, and `FIREBASE_PRIVATE_KEY` on Azure to enable live closed-app delivery.
 * **Verification**: `npm run build` exit `0`, Jest **36/36 suites (195/195 tests) PASS**.
+
+---
+
+## 12. December 20, 2026 Update — DB-Backed Media Storage, Sandbox KYC & Bank Progress (`c47c919`)
+
+* **PostgreSQL `BYTEA` Media Storage (`333e0b9`)**: Incomplete Cloudinary credentials (blank `CLOUDINARY_API_SECRET`) now log a warning and fall back to persistent `uploaded_files.data` (`BYTEA`) storage matching Customer Backend (explicit placeholder strings remain rejected in production). Private KYC uploads (`kyc_identity`, `kyc_selfie`, `kyc_address`) also persist to owner-scoped PostgreSQL `BYTEA` storage (`private/...`, `Cache-Control: private, no-store`).
+* **Sandbox KYC Isolation & Admin Sync**: Sandbox/demo government-ID checks never set `identitySubmittedAt` or approve live KYC; `submitGovernmentId` and `submitKyc` await Admin syncs and return sync status; `internal.service.ts` handles duplicate verification decisions idempotently.
+* **Bank Onboarding Progression (`c47c919`)**: `progress-engine.service.ts` marks the `'bank'` onboarding step submitted once `maskedBankAccount` and `bankIfsc` exist, keeping `kyc.bankVerified` strictly `false` until real penny-drop or manual verification completes (`kyc-bank-security.spec.ts` unchanged).
+* **Verification**: `uploads/` + `kyc/` + `internal.service.spec.ts` Jest **7/7 suites (45/45 PASS)**; Azure deploys `50614861999` (`333e0b9`) & `50616369875` (`c47c919`) succeeded.
+* **Paired Apps**: [KoBuddy Companion v1.0.90](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.90) · [KoBuddy Customer v1.0.42](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.42) · [Org README](https://github.com/CoBuddyHQ/.github).
