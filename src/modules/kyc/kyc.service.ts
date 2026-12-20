@@ -1203,6 +1203,15 @@ export class KycService {
       const updateData: Record<string, unknown> = {
         declarationConsents: { ...consents, bankVerification: bankMeta },
       };
+      if (!existingKyc?.maskedBankAccount) {
+        updateData.maskedBankAccount = `••••${bankAccount.slice(-4)}`;
+      }
+      if (!existingKyc?.bankIfsc) {
+        updateData.bankIfsc = ifsc;
+      }
+      if (!existingKyc?.bankHolderName && (dto?.name?.trim() || companion?.displayName)) {
+        updateData.bankHolderName = dto?.name?.trim() || companion?.displayName;
+      }
       if (shouldPromoteBankVerified) {
         updateData.bankVerified = true;
         if (result.bankName) updateData.bankName = result.bankName;
@@ -1426,7 +1435,7 @@ export class KycService {
             applicantPhone: comp?.phone,
             cityName: comp?.city || 'Bengaluru',
             documentType: kyc.identityDocumentType || 'AADHAAR',
-            idDocumentUrl: kyc.identityDocumentUrl || '',
+            idDocumentUrl: kyc.identityDocumentUrl || undefined,
             selfieUrl: kyc.selfieImageUrl || '',
             backgroundDeclarationUrl: (kyc.declarationConsents as any)?.declarationUrl || '',
             status: 'PENDING_MANUAL_REVIEW',

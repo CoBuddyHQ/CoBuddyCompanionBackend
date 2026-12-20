@@ -20,6 +20,7 @@ export class EarningsService {
     const now = new Date();
     const where: any = {
       status: 'pending_review',
+      type: { not: 'payout_transfer' },
       OR: [
         { payoutEligibleAt: { lte: now } },
         { createdAt: { lte: new Date(now.getTime() - 24 * 60 * 60 * 1000) } },
@@ -188,6 +189,10 @@ export class EarningsService {
     await this.autoClearEligibleEarnings(companionId);
 
     return this.prisma.$transaction(async (tx) => {
+      // Serialize concurrent payout requests for the same companion to prevent double-spend.
+      if (typeof (tx as any).$executeRaw === 'function') {
+        await (tx as any).$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`payout:${companionId}`}))`;
+      }
       const eligibleTxs = await tx.earningsTransaction.findMany({
         where: { companionId, status: { in: ['payout_eligible', 'approved'] } },
       });
@@ -249,7 +254,8 @@ export class EarningsService {
           companionId,
           payoutId: payout.id,
           type: 'payout_transfer',
-          status: initialStatus === 'completed' ? 'approved' : 'pending_review',
+          // Reserve funds immediately from availableBalance so concurrent/subsequent requests cannot double-spend.
+          status: 'approved',
           amount: -amount,
           description: `Payout withdrawal to bank account ${maskedBank}`,
           payoutEligibleAt: new Date(),

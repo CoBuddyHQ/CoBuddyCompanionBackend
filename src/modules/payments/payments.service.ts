@@ -293,14 +293,41 @@ export class PaymentsService {
         break;
       }
 
-      // Payout failed — mark as failed so companion can retry
-      case 'payout.failed': {
+      // Payout failed — mark as failed and idempotently reverse any reserved debit
+      case 'payout.failed':
+      case 'payout.reversed': {
         const payout = event.payload.payout.entity;
+        const matched = await this.prisma.payoutRecord.findMany({
+          where: { razorpayPayoutId: payout.id },
+          select: { id: true, companionId: true, amount: true, maskedBank: true },
+        });
         await this.prisma.payoutRecord.updateMany({
           where: { razorpayPayoutId: payout.id },
-          data:  { status: 'failed', failureReason: payout.failure_reason },
+          data: { status: 'failed', failureReason: payout.failure_reason || event.event },
         });
-        this.logger.warn(`Payout ${payout.id} failed: ${payout.failure_reason}`);
+        for (const rec of matched) {
+          const existingReversal = await this.prisma.earningsTransaction.findFirst({
+            where: {
+              payoutId: rec.id,
+              type: 'payout_transfer',
+              amount: { gt: 0 },
+            },
+          });
+          if (!existingReversal) {
+            await this.prisma.earningsTransaction.create({
+              data: {
+                companionId: rec.companionId,
+                payoutId: rec.id,
+                type: 'payout_transfer',
+                status: 'approved',
+                amount: Math.abs(Number(rec.amount)),
+                description: `Reversal for failed payout to ${rec.maskedBank}`,
+                payoutEligibleAt: new Date(),
+              },
+            });
+          }
+        }
+        this.logger.warn(`Payout ${payout.id} failed: ${payout.failure_reason || event.event}`);
         break;
       }
 
@@ -394,15 +421,22 @@ export class PaymentsService {
 
       this.logger.log('Payout initiated with the configured payment provider.');
 
-      // Update DB with Razorpay payout ID
+      // Map RazorpayX payout lifecycle statuses into Prisma PayoutStatus enum safely.
+      const rawStatus = String(data.status || '').toLowerCase();
+      const mappedStatus =
+        rawStatus === 'processed'
+          ? 'completed'
+          : ['failed', 'rejected', 'cancelled', 'reversed'].includes(rawStatus)
+            ? 'failed'
+            : 'processing';
       await this.prisma.payoutRecord.update({
         where: { id: params.payoutRecordId },
-        data:  { razorpayPayoutId: data.id, status: data.status },
+        data:  { razorpayPayoutId: data.id, status: mappedStatus as any },
       });
 
       return {
         razorpayPayoutId: data.id,
-        status:           data.status,
+        status:           mappedStatus,
         utr:              data.utr ?? null,
       };
     } catch {

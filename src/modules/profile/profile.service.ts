@@ -815,7 +815,7 @@ export class ProfileService {
           categories: true,
           languages: true,
           serviceAreas: true,
-          galleryPhotos: { take: 5 },
+          galleryPhotos: { orderBy: { sortOrder: 'asc' } },
         },
       }),
       this.prisma.companion.count({ where }),
@@ -842,7 +842,7 @@ export class ProfileService {
         categories: true,
         languages: true,
         serviceAreas: true,
-        galleryPhotos: true,
+        galleryPhotos: { orderBy: { sortOrder: 'asc' } },
         reviews: { take: 10, orderBy: { createdAt: 'desc' } },
       },
     });
