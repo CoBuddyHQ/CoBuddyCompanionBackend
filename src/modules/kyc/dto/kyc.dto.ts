@@ -248,6 +248,26 @@ export class VerifyBankDto {
   @ApiProperty({ example: 'bank-12345678' })
   @IsString()
   bankId: string;
+
+  @ApiPropertyOptional({ description: 'Transient bank account number sent to Cashfree BAV V2; never stored in DB or logs.' })
+  @IsOptional()
+  @IsString()
+  bankAccount?: string;
+
+  @ApiPropertyOptional({ example: 'YESB0000262' })
+  @IsOptional()
+  @IsString()
+  ifsc?: string;
+
+  @ApiPropertyOptional({ example: 'John Doe' })
+  @IsOptional()
+  @IsString()
+  name?: string;
+
+  @ApiPropertyOptional({ example: '9999999999' })
+  @IsOptional()
+  @IsString()
+  phone?: string;
 }
 
 export class SaveUpiDto {

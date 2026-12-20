@@ -1,4 +1,5 @@
 import { Injectable, BadRequestException } from '@nestjs/common';
+import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../../prisma/prisma.service';
 import { OnboardingSyncDto } from './dto/settings.dto';
 
@@ -47,25 +48,32 @@ export class SettingsService {
 
   // ─── POST /companion/settings/pin/change ───────────────────────────────────
   async changePin(companionId: string, dto: { currentPin: string; newPin: string }) {
+    const currentPin = String(dto?.currentPin || '').trim();
+    const newPin = String(dto?.newPin || '').trim();
+    if (!/^\d{4,6}$/.test(newPin)) {
+      throw new BadRequestException('New PIN must be 4 to 6 digits.');
+    }
+
     const companionPin = await this.prisma.companionPIN.findUnique({
       where: { companionId },
     });
+    const newPinHash = await bcrypt.hash(newPin, 12);
+
     if (!companionPin) {
-      // If they don't have a PIN yet, just create it
       await this.prisma.companionPIN.create({
-        data: { companionId, pinHash: dto.newPin }, // should hash in prod
+        data: { companionId, pinHash: newPinHash },
       });
       return { success: true, message: 'PIN created.' };
     }
-    
-    // Validate current PIN
-    if (companionPin.pinHash !== dto.currentPin) {
+
+    const isMatch = await bcrypt.compare(currentPin, companionPin.pinHash);
+    if (!isMatch) {
       throw new BadRequestException('Current PIN is incorrect');
     }
 
     await this.prisma.companionPIN.update({
       where: { companionId },
-      data: { pinHash: dto.newPin }, // should hash
+      data: { pinHash: newPinHash },
     });
 
     return { success: true, message: 'PIN changed successfully.' };

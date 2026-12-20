@@ -12,6 +12,7 @@ import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../prisma/prisma.service';
 import { createScopedAppealToken } from '../../common/utils/appeal-token.util';
 import { QA_TEST_OTP, isReservedTestOtp, isTestOtpAllowed, isTestPhoneAllowlisted } from '../../common/utils/otp-test.util';
+import { extractCountryCode, isWeakPin } from '../../common/utils/field-validation.util';
 import * as bcrypt from 'bcrypt';
 import { randomInt } from 'node:crypto';
 import { sendMsg91Otp } from './msg91-otp';
@@ -179,7 +180,7 @@ export class AuthService {
       }
     } else {
       companion = await this.prisma.companion.create({
-        data: { phone: dto.phone, countryCode: dto.phone.startsWith('+91') ? '+91' : '+1' },
+        data: { phone: dto.phone, countryCode: extractCountryCode(dto.phone, '+91') },
       });
       this.logger.log(`New companion registered: ${companion.id}`);
     }
@@ -254,6 +255,15 @@ export class AuthService {
   // ── POST /auth/companion/pin/set ──────────────────────────────────────────
 
   async setPin(companionId: string, dto: SetPinDto) {
+    if (!/^\d{4,6}$/.test(dto.pin)) {
+      throw new BadRequestException('PIN must be 4 to 6 numeric digits.');
+    }
+    if (dto.confirmPin !== undefined && dto.pin !== dto.confirmPin) {
+      throw new BadRequestException('PINs do not match.');
+    }
+    if (isWeakPin(dto.pin)) {
+      throw new BadRequestException('Choose a PIN that is not repeated or sequential digits.');
+    }
     const existing = await this.prisma.companionPIN.findUnique({ where: { companionId } });
     const pinHash = await bcrypt.hash(dto.pin, 12);
 

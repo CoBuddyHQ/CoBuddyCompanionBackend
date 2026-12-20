@@ -54,6 +54,30 @@ export interface DigiLockerPhotoFetchResult {
   photoByteLength: number | null;
 }
 
+export interface BankAccountVerifyInput {
+  bankAccount: string;
+  ifsc: string;
+  name?: string;
+  phone?: string;
+}
+
+export interface BankAccountVerifyResult {
+  provider: 'cashfree_secure_id';
+  environment: 'sandbox' | 'production';
+  isSandbox: boolean;
+  valid: boolean;
+  accountStatus: string;
+  accountStatusCode: string | null;
+  referenceId: string | null;
+  nameAtBank: string | null;
+  bankName: string | null;
+  branch: string | null;
+  city: string | null;
+  nameMatchScore: string | null;
+  nameMatchResult: string | null;
+  message: string;
+}
+
 const DEMO_OTP_TTL_MS = 10 * 60 * 1000;
 const DEMO_ACCEPTED_OTP = '123456';
 
@@ -105,7 +129,11 @@ export class CashfreeSecureIdService {
     };
   }
 
-  private async postJson(path: string, body: Record<string, unknown>): Promise<any> {
+  private async postJson(
+    path: string,
+    body: Record<string, unknown>,
+    serviceLabel = 'Govt-ID provider',
+  ): Promise<any> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
@@ -117,15 +145,25 @@ export class CashfreeSecureIdService {
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok) {
+        const errCode = typeof json?.code === 'string' ? json.code : '';
         const sanitizedMsg =
           typeof json?.message === 'string' && json.message.length <= 160
             ? json.message
             : `Provider returned HTTP ${res.status}.`;
-        this.logger.warn(`Cashfree Secure ID ${path} returned HTTP ${res.status}.`);
+        this.logger.warn(
+          `Cashfree Secure ID ${path} returned HTTP ${res.status}${errCode ? ` (${errCode})` : ''}.`,
+        );
+        if (errCode === 'ip_validation_failed') {
+          throw new ServiceUnavailableException(
+            `${serviceLabel} IP whitelist is pending. Your account remains pending verification.`,
+          );
+        }
         if (res.status >= 400 && res.status < 500 && res.status !== 401 && res.status !== 403) {
           throw new BadRequestException(sanitizedMsg);
         }
-        throw new ServiceUnavailableException('Govt-ID provider is temporarily unavailable. Please retry.');
+        throw new ServiceUnavailableException(
+          `${serviceLabel} is temporarily unavailable. Please retry.`,
+        );
       }
       return json;
     } catch (err: any) {
@@ -133,7 +171,9 @@ export class CashfreeSecureIdService {
         throw err;
       }
       this.logger.warn(`Cashfree Secure ID ${path} request failed or timed out.`);
-      throw new ServiceUnavailableException('Govt-ID provider request timed out or failed. Please retry.');
+      throw new ServiceUnavailableException(
+        `${serviceLabel} request timed out or failed. Please retry.`,
+      );
     } finally {
       clearTimeout(timer);
     }
@@ -457,5 +497,102 @@ export class CashfreeSecureIdService {
     throw new ServiceUnavailableException(
       'Aadhaar OKYC verification provider is not configured. Please try again later.',
     );
+  }
+
+  /**
+   * Calls Cashfree Bank Account Verification Sync V2 (POST /bank-account/sync).
+   * - Never stores or logs full bank account numbers, phone numbers, or API secrets.
+   * - Strictly marks sandbox results (`isSandbox: true`) so callers never approve live payouts/KYC.
+   */
+  async verifyBankAccountSync(input: BankAccountVerifyInput): Promise<BankAccountVerifyResult> {
+    if (!this.hasCashfreeConfig()) {
+      throw new ServiceUnavailableException(
+        'Bank account verification provider is not configured. Your account remains pending verification.',
+      );
+    }
+
+    const bankAccount = String(input.bankAccount || '').replace(/\s+/g, '');
+    if (!/^[A-Za-z0-9]{6,40}$/.test(bankAccount)) {
+      throw new BadRequestException(
+        'Enter a valid bank account number (6 to 40 letters or digits).',
+      );
+    }
+
+    const ifsc = String(input.ifsc || '').trim().toUpperCase();
+    if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifsc)) {
+      throw new BadRequestException('Enter a valid 11-character IFSC code.');
+    }
+
+    const payload: Record<string, unknown> = {
+      bank_account: bankAccount,
+      ifsc,
+    };
+    const cleanName = typeof input.name === 'string' ? input.name.trim().slice(0, 100) : '';
+    if (cleanName.length > 0) {
+      payload.name = cleanName;
+    }
+    const cleanPhone = typeof input.phone === 'string' ? input.phone.replace(/\D/g, '') : '';
+    if (cleanPhone.length >= 10) {
+      payload.phone = cleanPhone.slice(-10);
+    }
+
+    const env = this.getEnvironment();
+    const isSandbox = env === 'sandbox';
+    const data = await this.postJson(
+      '/bank-account/sync',
+      payload,
+      'Bank verification provider',
+    );
+
+    const accountStatus = String(data?.account_status || 'UNKNOWN').toUpperCase();
+    const valid = accountStatus === 'VALID';
+    const accountStatusCode =
+      typeof data?.account_status_code === 'string' ? data.account_status_code : null;
+    const referenceId =
+      data?.reference_id != null && String(data.reference_id).trim().length > 0
+        ? String(data.reference_id)
+        : null;
+    const nameAtBank = typeof data?.name_at_bank === 'string' ? data.name_at_bank : null;
+    const bankName =
+      typeof data?.bank_name === 'string'
+        ? data.bank_name
+        : typeof data?.ifsc_details?.bank === 'string'
+          ? data.ifsc_details.bank
+          : null;
+    const branch = typeof data?.branch === 'string' ? data.branch : null;
+    const city = typeof data?.city === 'string' ? data.city : null;
+    const nameMatchScore =
+      data?.name_match_score != null ? String(data.name_match_score) : null;
+    const nameMatchResult =
+      typeof data?.name_match_result === 'string' ? data.name_match_result : null;
+
+    let message: string;
+    if (valid && isSandbox) {
+      message =
+        'Bank account validated in Cashfree Sandbox (test only — does not approve live payouts or production KYC).';
+    } else if (valid) {
+      message = 'Bank account verified successfully.';
+    } else if (isSandbox) {
+      message = `Cashfree Sandbox returned status ${accountStatus}. Bank account remains pending verification.`;
+    } else {
+      message = `Bank account could not be verified (status: ${accountStatus}). Please check account number and IFSC.`;
+    }
+
+    return {
+      provider: 'cashfree_secure_id',
+      environment: env,
+      isSandbox,
+      valid,
+      accountStatus,
+      accountStatusCode,
+      referenceId,
+      nameAtBank,
+      bankName,
+      branch,
+      city,
+      nameMatchScore,
+      nameMatchResult,
+      message,
+    };
   }
 }

@@ -8,6 +8,16 @@ import { CashfreeSecureIdService } from './cashfree-secure-id.service';
 import { InternalBridgeService } from '../internal/internal-bridge.service';
 import { MasterDataService } from '../master-data/master-data.service';
 import { BasicDetailsDto, SaveDeclarationDto, SubmitGovernmentIdDto, UpdateGovernmentIdTypeDto, SubmitSelfieDto, SaveAddressDto, SavePanDto, SaveBankDto, VerifyBankDto, SaveUpiDto, InitiateGovtIdDto, VerifyGovtIdOtpDto, StartDigiLockerDto, SupportedGovtIdType } from './dto/kyc.dto';
+import {
+  calculateExactAge,
+  isValidBankAccount,
+  isValidGst,
+  isValidIfsc,
+  isValidPan,
+  isValidPinCode,
+  isValidUpiId,
+  parseStrictIsoDate,
+} from '../../common/utils/field-validation.util';
 
 @Injectable()
 export class KycService {
@@ -64,13 +74,24 @@ export class KycService {
       companionData.email = cleanEmail;
     }
     if (dto.dateOfBirth) {
-      const parsedDate = new Date(dto.dateOfBirth);
-      if (!isNaN(parsedDate.getTime())) {
-        companionData.dateOfBirth = parsedDate;
+      const parsedDate = parseStrictIsoDate(dto.dateOfBirth);
+      if (!parsedDate) {
+        throw new BadRequestException('Enter a valid date of birth in YYYY-MM-DD format.');
       }
+      const exactAge = calculateExactAge(parsedDate);
+      if (exactAge < 18 || exactAge > 120) {
+        throw new BadRequestException('You must be at least 18 years old to register as a companion.');
+      }
+      companionData.dateOfBirth = parsedDate;
     }
-    if (dto.gender) companionData.gender = dto.gender;
-    if (dto.displayName) companionData.displayName = dto.displayName;
+    if (dto.gender) companionData.gender = dto.gender.trim();
+    if (dto.displayName) {
+      const cleanDisplay = dto.displayName.trim();
+      if (cleanDisplay.length < 2 || cleanDisplay.length > 50) {
+        throw new BadRequestException('Display name must be between 2 and 50 characters.');
+      }
+      companionData.displayName = cleanDisplay;
+    }
 
     if (Object.keys(companionData).length > 0) {
       try {
@@ -92,12 +113,16 @@ export class KycService {
     // 2. Update KYC record (legal names)
     const kycData: any = {};
     if (dto.legalName) {
-      const parts = dto.legalName.trim().split(' ');
+      const cleanLegal = dto.legalName.trim();
+      if (cleanLegal.length < 2 || cleanLegal.length > 100) {
+        throw new BadRequestException('Legal name must be between 2 and 100 characters.');
+      }
+      const parts = cleanLegal.split(/\s+/);
       kycData.legalFirstName = parts[0] || '';
       kycData.legalLastName = parts.slice(1).join(' ') || '';
     }
-    if (dto.legalFirstName !== undefined) kycData.legalFirstName = dto.legalFirstName;
-    if (dto.legalLastName !== undefined) kycData.legalLastName = dto.legalLastName;
+    if (dto.legalFirstName !== undefined) kycData.legalFirstName = dto.legalFirstName.trim();
+    if (dto.legalLastName !== undefined) kycData.legalLastName = dto.legalLastName.trim();
 
     if (Object.keys(kycData).length > 0) {
       await this.prisma.companionKYC.upsert({
@@ -195,6 +220,14 @@ export class KycService {
       const dob = String(dto.dateOfBirth || '').trim();
       if (!/^\d{4}-\d{2}-\d{2}$/.test(dob)) {
         throw new BadRequestException('Enter your date of birth in YYYY-MM-DD format for Driving Licence verification.');
+      }
+      const parsedDob = parseStrictIsoDate(dob);
+      if (!parsedDob) {
+        throw new BadRequestException('Enter a valid calendar date of birth in YYYY-MM-DD format.');
+      }
+      const age = calculateExactAge(parsedDob);
+      if (age < 18 || age > 120) {
+        throw new BadRequestException('You must be at least 18 years old for Driving Licence verification.');
       }
     } else {
       throw new BadRequestException('Unsupported document type.');
@@ -920,14 +953,34 @@ export class KycService {
   // ─── POST /companion/kyc/address ─────────────────────────────────────────────
   // AddressVerificationScreen
   async saveAddress(companionId: string, dto: SaveAddressDto) {
+    const line1 = String(dto.line1 || '').trim();
+    const line2 = dto.line2 !== undefined ? String(dto.line2).trim() : undefined;
+    const city = String(dto.city || '').trim();
+    const state = String(dto.state || '').trim();
+    const pinCode = String(dto.pinCode || '').trim();
+    if (line1.length < 3 || line1.length > 100) {
+      throw new BadRequestException('Address line 1 must be between 3 and 100 characters.');
+    }
+    if (line2 !== undefined && line2.length > 100) {
+      throw new BadRequestException('Address line 2 must be 100 characters or fewer.');
+    }
+    if (city.length < 2 || city.length > 100) {
+      throw new BadRequestException('Enter a valid city name (2–100 characters).');
+    }
+    if (state.length < 2 || state.length > 100) {
+      throw new BadRequestException('Enter a valid state name (2–100 characters).');
+    }
+    if (!isValidPinCode(pinCode)) {
+      throw new BadRequestException('Enter a valid 6-digit Indian PIN code.');
+    }
     await this.prisma.companionKYC.upsert({
       where: { companionId },
       update: {
-        addressLine1: dto.line1,
-        addressLine2: dto.line2,
-        addressCity: dto.city,
-        addressState: dto.state,
-        addressPinCode: dto.pinCode,
+        addressLine1: line1,
+        addressLine2: line2,
+        addressCity: city,
+        addressState: state,
+        addressPinCode: pinCode,
         addressType: dto.addressType,
         addressIdMatch: dto.idMatch,
         addressDocumentType: dto.addressDocumentType || dto.documentType,
@@ -936,11 +989,11 @@ export class KycService {
       },
       create: {
         companionId,
-        addressLine1: dto.line1,
-        addressLine2: dto.line2,
-        addressCity: dto.city,
-        addressState: dto.state,
-        addressPinCode: dto.pinCode,
+        addressLine1: line1,
+        addressLine2: line2,
+        addressCity: city,
+        addressState: state,
+        addressPinCode: pinCode,
         addressType: dto.addressType,
         addressIdMatch: dto.idMatch,
         addressDocumentType: dto.addressDocumentType || dto.documentType,
@@ -954,20 +1007,32 @@ export class KycService {
   // ─── POST /companion/kyc/upi ─────────────────────────────────────────────────
   // UPIDetailsScreen
   async saveUpi(companionId: string, dto: SaveUpiDto) {
-    const rawUpi = dto.upiId || dto.maskedUpi || '';
-    const maskedUpi = dto.maskedUpi || (rawUpi.includes('@') ? `${rawUpi.slice(0, 2)}••••@${rawUpi.split('@')[1]}` : rawUpi);
+    const cleanedUpi = dto.upiId?.trim().toLowerCase();
+    if (cleanedUpi && !isValidUpiId(cleanedUpi)) {
+      throw new BadRequestException('Enter a valid UPI ID (e.g. yourname@okaxis).');
+    }
+    const rawUpi = cleanedUpi || dto.maskedUpi?.trim() || '';
+    if (!rawUpi) {
+      throw new BadRequestException('UPI ID is required.');
+    }
+    const maskedUpi = dto.maskedUpi?.trim() || (() => {
+      if (!rawUpi.includes('@')) return rawUpi;
+      const [user, handle] = rawUpi.split('@');
+      if (user.length <= 2) return `${user.slice(0, 1)}••@${handle}`;
+      return `${user.slice(0, 2)}••••@${handle}`;
+    })();
 
     await this.prisma.companionKYC.upsert({
       where: { companionId },
       update: {
         maskedUpi,
-        upiPayoutLabel: dto.payoutLabel,
+        upiPayoutLabel: dto.payoutLabel?.trim() || undefined,
         upiIsPrimary: dto.isPrimary ?? true,
       },
       create: {
         companionId,
         maskedUpi,
-        upiPayoutLabel: dto.payoutLabel,
+        upiPayoutLabel: dto.payoutLabel?.trim() || undefined,
         upiIsPrimary: dto.isPrimary ?? true,
       },
     });
@@ -977,25 +1042,45 @@ export class KycService {
   // ─── POST /companion/kyc/pan ─────────────────────────────────────────────────
   // PANTaxDetailsScreen
   async savePan(companionId: string, dto: SavePanDto) {
-    const rawPan = dto.panNumber || dto.maskedPan || '';
-    const maskedPan = dto.maskedPan || (rawPan.length >= 6 ? `${rawPan.slice(0, 4)}****${rawPan.slice(-2)}` : rawPan);
+    const panName = String(dto.panName || '').trim();
+    if (panName.length < 2 || panName.length > 100) {
+      throw new BadRequestException('Enter the full name on your PAN card (2–100 characters).');
+    }
+    const cleanedPan = dto.panNumber?.trim().replace(/\s+/g, '').toUpperCase();
+    if (cleanedPan && !isValidPan(cleanedPan)) {
+      throw new BadRequestException('Enter a valid 10-character PAN (e.g. ABCDE1234F).');
+    }
+    const rawGst = dto.hasGST ? String(dto.gstNumber || '').trim().replace(/\s+/g, '').toUpperCase() : '';
+    if (dto.hasGST) {
+      if (!rawGst || !isValidGst(rawGst)) {
+        throw new BadRequestException('Enter a valid 15-character GSTIN.');
+      }
+      if (cleanedPan && rawGst.slice(2, 12) !== cleanedPan) {
+        throw new BadRequestException('GSTIN must match your entered PAN number (characters 3–12).');
+      }
+    }
+    const rawPan = cleanedPan || dto.maskedPan?.trim().toUpperCase() || '';
+    if (!rawPan) {
+      throw new BadRequestException('PAN number is required.');
+    }
+    const maskedPan = dto.maskedPan?.trim().toUpperCase() || (rawPan.length >= 6 ? `${rawPan.slice(0, 4)}****${rawPan.slice(-2)}` : rawPan);
 
     await this.prisma.companionKYC.upsert({
       where: { companionId },
       update: {
         maskedPan,
-        panName: dto.panName,
-        taxResidency: dto.taxResidency ?? 'India',
+        panName,
+        taxResidency: dto.taxResidency?.trim() || 'India',
         hasGST: dto.hasGST ?? false,
-        gstNumber: dto.hasGST ? dto.gstNumber ?? null : null,
+        gstNumber: dto.hasGST ? rawGst : null,
       },
       create: {
         companionId,
         maskedPan,
-        panName: dto.panName,
-        taxResidency: dto.taxResidency ?? 'India',
+        panName,
+        taxResidency: dto.taxResidency?.trim() || 'India',
         hasGST: dto.hasGST ?? false,
-        gstNumber: dto.hasGST ? dto.gstNumber ?? null : null,
+        gstNumber: dto.hasGST ? rawGst : null,
       },
     });
     return { success: true, onboardingStatus: await this.progressEngine.getOnboardingStatus(companionId), message: 'PAN details saved.' };
@@ -1004,29 +1089,42 @@ export class KycService {
   // ─── POST /companion/kyc/bank ────────────────────────────────────────────────
   // AddBankAccountScreen — only last 4 digits stored (privacy P0)
   async saveBank(companionId: string, dto: SaveBankDto) {
-    const rawAcc = dto.accountNumber || dto.maskedAccount || '';
-    const maskedAccount = dto.maskedAccount || (rawAcc.length >= 4 ? `••••${rawAcc.slice(-4)}` : rawAcc || '••••');
+    const holderName = String(dto.holderName || '').trim();
+    if (holderName.length < 2 || holderName.length > 100) {
+      throw new BadRequestException('Account holder name must be between 2 and 100 characters.');
+    }
+    const ifsc = String(dto.ifsc || '').trim().toUpperCase();
+    if (!isValidIfsc(ifsc)) {
+      throw new BadRequestException('Enter a valid 11-character IFSC code (e.g. HDFC0001234).');
+    }
+    const cleanedAccount = dto.accountNumber?.replace(/\s+/g, '');
+    if (cleanedAccount && !isValidBankAccount(cleanedAccount)) {
+      throw new BadRequestException('Enter a valid bank account number (6 to 40 letters or digits).');
+    }
+    const rawAcc = cleanedAccount || dto.maskedAccount?.trim() || '';
+    const maskedAccount = dto.maskedAccount?.trim() || (rawAcc.length >= 4 ? `••••${rawAcc.slice(-4)}` : rawAcc || '••••');
     const autoVerifyBank =
+      !this.cashfreeSecureId?.hasCashfreeConfig() &&
       process.env.ALLOW_SIMULATED_PAYMENTS === 'true' &&
       process.env.NODE_ENV !== 'production';
 
     await this.prisma.companionKYC.upsert({
       where: { companionId },
       update: {
-        bankHolderName: dto.holderName,
+        bankHolderName: holderName,
         maskedBankAccount: maskedAccount,
-        bankIfsc: dto.ifsc,
+        bankIfsc: ifsc,
         bankAccountType: dto.accountType ?? 'savings',
-        bankName: dto.bankName ?? 'Bank Account',
+        bankName: dto.bankName?.trim() || 'Bank Account',
         bankVerified: autoVerifyBank,
       },
       create: {
         companionId,
-        bankHolderName: dto.holderName,
+        bankHolderName: holderName,
         maskedBankAccount: maskedAccount,
-        bankIfsc: dto.ifsc,
+        bankIfsc: ifsc,
         bankAccountType: dto.accountType ?? 'savings',
-        bankName: dto.bankName ?? 'Bank Account',
+        bankName: dto.bankName?.trim() || 'Bank Account',
         bankVerified: autoVerifyBank,
       },
     });
@@ -1036,16 +1134,120 @@ export class KycService {
     return { success: true, onboardingStatus: await this.progressEngine.getOnboardingStatus(companionId),
       bankId: `bank-${companionId.slice(-8)}`,
       maskedAccount,
-      bankName: dto.bankName ?? 'Bank Account',
+      bankName: dto.bankName?.trim() || 'Bank Account',
       bankVerified: autoVerifyBank,
       message: autoVerifyBank ? 'Bank account linked and verified.' : 'Bank account submitted for verification.',
     };
   }
 
   // ─── POST /companion/kyc/bank/verify ─────────────────────────────────────────
-  // BankAccountVerificationScreen
+  // BankAccountVerificationScreen — Cashfree BAV V2 sync with strict sandbox isolation
   async verifyBank(companionId: string, dto: VerifyBankDto) {
-    void dto;
+    if (this.cashfreeSecureId?.hasCashfreeConfig()) {
+      const [existingKyc, companion] = await Promise.all([
+        this.prisma.companionKYC.findUnique?.({
+          where: { companionId },
+          select: {
+            bankHolderName: true,
+            bankIfsc: true,
+            bankName: true,
+            bankVerified: true,
+            maskedBankAccount: true,
+            declarationConsents: true,
+          },
+        }),
+        this.prisma.companion?.findUnique?.({
+          where: { id: companionId },
+          select: { displayName: true, phone: true },
+        }),
+      ]);
+
+      const bankAccount = dto?.bankAccount?.trim() || '';
+      const ifsc = (dto?.ifsc || existingKyc?.bankIfsc || '').trim().toUpperCase();
+      if (!bankAccount) {
+        throw new BadRequestException(
+          'Re-enter your bank account number to verify it live. Full account numbers are never stored on CoBuddy.',
+        );
+      }
+      if (!ifsc) {
+        throw new BadRequestException('IFSC code is required to verify your bank account.');
+      }
+
+      const result = await this.cashfreeSecureId.verifyBankAccountSync({
+        bankAccount,
+        ifsc,
+        name: dto?.name?.trim() || existingKyc?.bankHolderName || companion?.displayName || undefined,
+        phone: dto?.phone?.trim() || companion?.phone || undefined,
+      });
+
+      const consents = (existingKyc?.declarationConsents as Record<string, any>) || {};
+      const bankMeta = {
+        provider: result.provider,
+        environment: result.environment,
+        isSandbox: result.isSandbox,
+        accountStatus: result.accountStatus,
+        accountStatusCode: result.accountStatusCode,
+        referenceId: result.referenceId,
+        bankName: result.bankName,
+        nameMatchScore: result.nameMatchScore,
+        nameMatchResult: result.nameMatchResult,
+        checkedAt: new Date().toISOString(),
+      };
+
+      // Strict sandbox isolation: sandbox validation NEVER sets production bankVerified = true.
+      const shouldPromoteBankVerified = !result.isSandbox && result.valid;
+      const persistedBankVerified = shouldPromoteBankVerified
+        ? true
+        : Boolean(existingKyc?.bankVerified && !result.isSandbox);
+
+      const updateData: Record<string, unknown> = {
+        declarationConsents: { ...consents, bankVerification: bankMeta },
+      };
+      if (shouldPromoteBankVerified) {
+        updateData.bankVerified = true;
+        if (result.bankName) updateData.bankName = result.bankName;
+      }
+
+      await this.prisma.companionKYC.upsert?.({
+        where: { companionId },
+        update: updateData,
+        create: {
+          companionId,
+          maskedBankAccount: `••••${bankAccount.slice(-4)}`,
+          bankIfsc: ifsc,
+          bankHolderName: dto?.name?.trim() || companion?.displayName || null,
+          bankName: result.bankName ?? 'Bank Account',
+          bankVerified: shouldPromoteBankVerified,
+          declarationConsents: { bankVerification: bankMeta },
+        },
+      });
+
+      if (shouldPromoteBankVerified) {
+        await this.logCompletion(companionId, 'bank', 'BankAccountVerificationScreen');
+      }
+
+      const onboardingStatus = await this.progressEngine.getOnboardingStatus(companionId);
+      return {
+        success: result.valid,
+        provider: result.provider,
+        environment: result.environment,
+        isSandbox: result.isSandbox,
+        bankVerified: persistedBankVerified,
+        sandboxVerified: result.isSandbox && result.valid,
+        accountStatus: result.accountStatus,
+        accountStatusCode: result.accountStatusCode,
+        referenceId: result.referenceId,
+        nameAtBank: result.nameAtBank,
+        bankName: result.bankName,
+        branch: result.branch,
+        city: result.city,
+        nameMatchScore: result.nameMatchScore,
+        nameMatchResult: result.nameMatchResult,
+        onboardingStatus,
+        message: result.message,
+      };
+    }
+
     const allowSimulatedBankVerify =
       process.env.ALLOW_SIMULATED_PAYMENTS === 'true' &&
       process.env.NODE_ENV !== 'production';
@@ -1092,21 +1294,31 @@ export class KycService {
   }
 
   // ─── POST /companion/kyc/declaration ─────────────────────────────────────────
-  // BackgroundDeclarationScreen
+  // BackgroundDeclarationScreen — MERGES into declarationConsents so DigiLocker,
+  // govtIdSandbox, bankVerification, and prior consent flags are never wiped.
   async saveDeclaration(companionId: string, dto: SaveDeclarationDto) {
     const { agreedAt, ...consents } = dto;
     const dateAgreed = agreedAt ? new Date(agreedAt) : new Date();
-    
+    const existing = await this.prisma.companionKYC.findUnique?.({
+      where: { companionId },
+      select: { declarationConsents: true },
+    });
+    const prevConsents =
+      existing?.declarationConsents && typeof existing.declarationConsents === 'object' && !Array.isArray(existing.declarationConsents)
+        ? (existing.declarationConsents as Record<string, any>)
+        : {};
+    const mergedConsents = { ...prevConsents, ...consents };
+
     await this.prisma.companionKYC.upsert({
       where: { companionId },
-      update: { 
+      update: {
         declarationAgreedAt: dateAgreed,
-        declarationConsents: consents,
+        declarationConsents: mergedConsents,
       },
-      create: { 
-        companionId, 
+      create: {
+        companionId,
         declarationAgreedAt: dateAgreed,
-        declarationConsents: consents,
+        declarationConsents: mergedConsents,
       },
     });
     return { success: true, onboardingStatus: await this.progressEngine.getOnboardingStatus(companionId), message: 'Declaration confirmed.' };
@@ -1118,6 +1330,11 @@ export class KycService {
     const kyc = await this.prisma.companionKYC.findUnique({ where: { companionId } });
     if (!kyc) throw new BadRequestException('KYC data not found. Please complete all steps.');
 
+    const currentCompanion = await this.prisma.companion.findUnique?.({
+      where: { id: companionId },
+      include: { categories: true, languages: true, serviceAreas: true },
+    });
+
     await this.prisma.companionKYC.update({
       where: { companionId },
       data: { submittedAt: new Date() },
@@ -1128,15 +1345,16 @@ export class KycService {
       profileStatus: 'submitted',
     };
 
+    // Only hydrate missing fields from draftData so stale drafts never overwrite fresh profile edits.
     if (kyc.draftData) {
       try {
         const draft = typeof kyc.draftData === 'string' ? JSON.parse(kyc.draftData) : kyc.draftData;
-        if (draft.professionalBio) updateData.bio = draft.professionalBio;
-        if (draft.city) updateData.city = draft.city;
-        if (draft.sessionRateINR) updateData.hourlyRate = draft.sessionRateINR;
-        if (draft.sessionDurationMins) updateData.sessionDuration = draft.sessionDurationMins;
+        if (!currentCompanion?.bio && draft.professionalBio) updateData.bio = draft.professionalBio;
+        if (!currentCompanion?.city && draft.city) updateData.city = draft.city;
+        if (!currentCompanion?.hourlyRate && draft.sessionRateINR) updateData.hourlyRate = draft.sessionRateINR;
+        if (!currentCompanion?.sessionDuration && draft.sessionDurationMins) updateData.sessionDuration = draft.sessionDurationMins;
 
-        if (Array.isArray(draft.spokenLanguages) && draft.spokenLanguages.length > 0) {
+        if ((!currentCompanion?.languages || currentCompanion.languages.length === 0) && Array.isArray(draft.spokenLanguages) && draft.spokenLanguages.length > 0) {
           await this.prisma.companionLanguage.deleteMany({ where: { companionId } });
           await this.prisma.companionLanguage.createMany({
             data: draft.spokenLanguages.map((lang: string, i: number) => ({
@@ -1147,17 +1365,17 @@ export class KycService {
           });
         }
 
-        if (Array.isArray(draft.broadAreas) && draft.broadAreas.length > 0) {
+        if ((!currentCompanion?.serviceAreas || currentCompanion.serviceAreas.length === 0) && Array.isArray(draft.broadAreas) && draft.broadAreas.length > 0) {
           await this.prisma.companionServiceArea.deleteMany({ where: { companionId } });
           await this.prisma.companionServiceArea.createMany({
             data: draft.broadAreas.map((area: string) => ({
               companionId,
-              area,           // FIX: Prisma schema field is 'area', not 'areaName'
+              area,
             })),
           });
         }
 
-        if (Array.isArray(draft.experienceCategories) && draft.experienceCategories.length > 0) {
+        if ((!currentCompanion?.categories || currentCompanion.categories.length === 0) && Array.isArray(draft.experienceCategories) && draft.experienceCategories.length > 0) {
           const bundle = await this.masterData?.getBundle().catch(() => null);
           const resolvedCategories = Array.from(
             new Set<Category>(
@@ -1247,22 +1465,49 @@ export class KycService {
   }
 
   // ─── POST /companion/kyc/resubmit ────────────────────────────────────────────
-  // ResubmitVerificationScreen
-  async resubmitKyc(companionId: string, dto: { updatedDocuments: string[] }) {
-    await this.prisma.companionKYC.update({
+  // ResubmitVerificationScreen — persists updated document URLs and syncs to Admin.
+  async resubmitKyc(companionId: string, dto: { updatedDocuments?: string[] }) {
+    const docs = Array.isArray(dto?.updatedDocuments)
+      ? dto.updatedDocuments.filter((u): u is string => typeof u === 'string' && u.trim().length > 0).map((u) => u.trim())
+      : [];
+    const kycUpdate: any = {
+      submittedAt: new Date(),
+      rejectionReason: null,
+      rejectedAt: null,
+    };
+    if (docs.length >= 1) kycUpdate.identityDocumentUrl = docs[0];
+    if (docs.length >= 2) kycUpdate.identityDocumentBackUrl = docs[1];
+
+    const updatedKyc = await this.prisma.companionKYC.update({
       where: { companionId },
-      data: {
-        submittedAt: new Date(),
-        rejectionReason: null,
-        rejectedAt: null,
-      },
+      data: kycUpdate,
     });
-    await this.prisma.companion.update({
+    const comp = await this.prisma.companion.update({
       where: { id: companionId },
       data: { verificationStatus: 'pending_review', profileStatus: 'submitted' },
     });
+    let adminSynced = false;
+    if (this.internalBridgeService) {
+      try {
+        await this.internalBridgeService.syncVerificationCaseToAdmin({
+          applicantId: companionId,
+          applicantType: 'COMPANION',
+          applicantName: comp?.displayName || 'Companion',
+          applicantPhone: comp?.phone,
+          cityName: comp?.city || undefined,
+          documentType: updatedKyc?.identityDocumentType || 'AADHAAR',
+          idDocumentUrl: updatedKyc?.identityDocumentUrl || docs[0] || '',
+          selfieUrl: updatedKyc?.selfieImageUrl || '',
+          status: 'PENDING_MANUAL_REVIEW',
+        });
+        adminSynced = true;
+      } catch (err: any) {
+        this.logger.warn(`Admin verification queue sync failed after resubmit (${companionId}): ${err?.message || 'unknown error'}`);
+      }
+    }
     return {
       success: true,
+      adminSynced,
       onboardingStatus: await this.progressEngine.getOnboardingStatus(companionId),
       message: 'Documents resubmitted for review.',
       submittedAt: new Date().toISOString(),

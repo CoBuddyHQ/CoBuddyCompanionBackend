@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import * as crypto from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
 
 @Injectable()
@@ -81,11 +82,16 @@ export class NotificationsService {
     return { unreadCount: count };
   }
 
-  async registerPushToken(companionId: string, token: string, deviceId: string, platform: string) {
+  async registerPushToken(companionId: string, token: string, deviceId?: string, platform = 'android') {
+    const cleanToken = String(token || '').trim();
+    const safeDeviceId =
+      typeof deviceId === 'string' && deviceId.trim().length > 0
+        ? deviceId.trim()
+        : `dev-${crypto.createHash('sha256').update(cleanToken).digest('hex').slice(0, 16)}`;
     await this.prisma.pushToken.upsert({
-      where: { companionId_deviceId: { companionId, deviceId } },
-      update: { token, platform },
-      create: { companionId, token, deviceId, platform },
+      where: { companionId_deviceId: { companionId, deviceId: safeDeviceId } },
+      update: { token: cleanToken, platform: platform || 'android' },
+      create: { companionId, token: cleanToken, deviceId: safeDeviceId, platform: platform || 'android' },
     });
     return { message: 'Push token registered successfully' };
   }

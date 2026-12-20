@@ -19,6 +19,8 @@ export interface OnboardingStatus {
   liveSelfieSaved: boolean;
   selfieSubmitted: boolean;
   livenessSubmitted: boolean;
+  addressProofUploaded: boolean;
+  bankVerified: boolean;
   kycApproved: boolean;
   kycStatusLabel: string;
   photoMatchStatus: 'not_ready' | 'manual_review' | 'matched' | 'retake_required';
@@ -136,8 +138,9 @@ export class ProgressEngineService {
     // 15. Selfie & liveness (single live private selfie — never forces a second video capture)
     checkModule('selfie', !!(kyc.selfieImageUrl || kyc.selfieSubmittedAt));
 
-    // 16. Residential address
-    checkModule('address', !!(kyc.addressDocumentUrl || kyc.addressSubmittedAt || (kyc.addressLine1 && kyc.addressCity)));
+    // 16. Residential address (text saved; proof upload tracked separately)
+    const addressProofUploaded = Boolean(kyc.addressDocumentUrl);
+    checkModule('address', !!(addressProofUploaded || (kyc.addressLine1 && kyc.addressCity && kyc.addressPinCode)));
 
     // 17. Companion pricing
     checkModule('pricing', !!(companion?.hourlyRate && Number(companion.hourlyRate) > 0));
@@ -145,8 +148,9 @@ export class ProgressEngineService {
     // 18. PAN Tax details
     checkModule('pan', !!(kyc.maskedPan));
 
-    // 19. Bank account details submitted (keeps kyc.bankVerified strictly false until penny-drop / manual verification)
-    checkModule('bank', !!(kyc.maskedBankAccount && (kyc.bankIfsc || kyc.bankVerified)));
+    // 19. Bank account details submitted (keeps kyc.bankVerified strictly false until verified)
+    const bankVerified = Boolean(kyc.bankVerified);
+    checkModule('bank', !!(kyc.maskedBankAccount && (kyc.bankIfsc || bankVerified)));
 
     // 20. UPI (optional, never blocks progress)
     checkModule('upi', true);
@@ -245,6 +249,8 @@ export class ProgressEngineService {
       liveSelfieSaved,
       selfieSubmitted,
       livenessSubmitted,
+      addressProofUploaded,
+      bankVerified,
       kycApproved,
       kycStatusLabel,
       photoMatchStatus,
