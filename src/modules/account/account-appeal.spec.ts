@@ -30,7 +30,12 @@ describe('Companion AccountService appeal & status lifecycle', () => {
     await service.deactivateAccount('comp-1', { reason: 'Taking a break' });
     expect(updateFn).toHaveBeenCalledWith({
       where: { id: 'comp-1' },
-      data: { accountStatus: 'deactivated', isAvailable: false, isOnline: false },
+      data: {
+        accountStatus: 'deactivated',
+        isAvailable: false,
+        isOnline: false,
+        tokenVersion: { increment: 1 },
+      },
     });
 
     delete process.env.ADMIN_API_URL;

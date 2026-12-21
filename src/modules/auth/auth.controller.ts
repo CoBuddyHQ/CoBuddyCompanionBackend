@@ -85,9 +85,18 @@ export class AuthController {
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth('companion-jwt')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Logout companion (revoke refresh token)' })
+  @ApiOperation({ summary: 'Logout companion (revoke current device session)' })
   async logout(@CurrentCompanion() companion: JwtPayload, @Body() dto: LogoutDto) {
-    return this.authService.logout(companion.sub, dto.deviceId);
+    return this.authService.logout(companion.sub, dto?.deviceId, companion.sid);
+  }
+
+  @Post('logout-all')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('companion-jwt')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Logout companion from all devices' })
+  async logoutAll(@CurrentCompanion() companion: JwtPayload) {
+    return this.authService.logoutAll(companion.sub);
   }
 
   /**

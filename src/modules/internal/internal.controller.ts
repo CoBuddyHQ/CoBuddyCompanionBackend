@@ -162,6 +162,23 @@ export class InternalController {
     return this.internalService.handleChatRelay(body);
   }
 
+  @Post('chat/event')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Internal S2S chat lifecycle event relay (delivered/read/edited/deleted)' })
+  @ApiHeader({ name: 'X-Internal-Service-Key', required: true })
+  async handleChatEvent(
+    @Body()
+    body: {
+      companionId?: string;
+      bookingId?: string;
+      conversationId?: string;
+      event: string;
+      payload: any;
+    },
+  ) {
+    return this.internalService.handleChatEvent(body);
+  }
+
   @Post('calls/relay')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Internal S2S voice call signal relay from Customer Backend' })

@@ -3,13 +3,18 @@ import {
   ConflictException,
   Injectable,
   NotFoundException,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { RedisService } from '../../common/redis/redis.service';
 
 @Injectable()
 export class AccountService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    @Optional() private redisService?: RedisService,
+  ) {}
 
   private async getOrCreateSettings(companionId: string) {
     let settings = await this.prisma.companionSettings.findUnique({ where: { companionId } });
@@ -115,12 +120,126 @@ export class AccountService {
     return { success: true, language: updated.language };
   }
 
+  // ─── GET /companion/account/sessions ───────────────────────────────────────
+  async getActiveSessions(companionId: string, currentSid?: string | null) {
+    const tokens = await this.prisma.refreshToken.findMany({
+      where: { companionId, isRevoked: false, expiresAt: { gt: new Date() } },
+      select: {
+        id: true,
+        sid: true,
+        deviceId: true,
+        deviceName: true,
+        createdAt: true,
+        lastActiveAt: true,
+        expiresAt: true,
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    return tokens.map((t, idx) => ({
+      id: t.id,
+      sid: t.sid,
+      deviceInfo: t.deviceName || t.deviceId || 'Android Device',
+      createdAt: t.createdAt,
+      lastActiveAt: t.lastActiveAt || t.createdAt,
+      expiresAt: t.expiresAt,
+      isCurrent: currentSid ? t.sid === currentSid : idx === 0,
+    }));
+  }
+
+  // ─── DELETE /companion/account/sessions/:id ────────────────────────────────
+  async revokeSession(companionId: string, sessionId: string, currentSid?: string | null) {
+    if (sessionId === 'others') {
+      const keep = currentSid
+        ? await this.prisma.refreshToken.findFirst({
+            where: { companionId, sid: currentSid, isRevoked: false },
+            select: { id: true },
+          })
+        : await this.prisma.refreshToken.findFirst({
+            where: { companionId, isRevoked: false },
+            orderBy: { createdAt: 'desc' },
+            select: { id: true },
+          });
+      const toRevoke = await this.prisma.refreshToken.findMany({
+        where: keep
+          ? { companionId, isRevoked: false, id: { not: keep.id } }
+          : { companionId, isRevoked: false },
+        select: { id: true, sid: true },
+      });
+      await this.prisma.refreshToken.updateMany({
+        where: keep
+          ? { companionId, id: { not: keep.id } }
+          : { companionId },
+        data: { isRevoked: true, revokedAt: new Date() },
+      });
+      for (const row of toRevoke) {
+        if (row.sid) {
+          await this.redisService?.revokeSid(row.sid, 1800).catch(() => {});
+          this.redisService?.emitSessionRevoked({
+            companionId,
+            sid: row.sid,
+            reason: 'revoked_by_other_device',
+          });
+        }
+      }
+      return { success: true, message: 'All other device sessions revoked', revokedCount: toRevoke.length };
+    }
+
+    const target = await this.prisma.refreshToken.findFirst({
+      where: {
+        companionId,
+        OR: [{ id: sessionId }, { sid: sessionId }],
+      },
+      select: { id: true, sid: true },
+    });
+    if (target) {
+      await this.prisma.refreshToken.updateMany({
+        where: { id: target.id, companionId },
+        data: { isRevoked: true, revokedAt: new Date() },
+      });
+      if (target.sid) {
+        await this.redisService?.revokeSid(target.sid, 1800).catch(() => {});
+        this.redisService?.emitSessionRevoked({
+          companionId,
+          sid: target.sid,
+          reason: 'revoked_by_user',
+        });
+      }
+    }
+    return { success: true, message: 'Session revoked' };
+  }
+
   // ─── POST /companion/account/deactivate ────────────────────────────────────
   async deactivateAccount(companionId: string, dto: { reason?: string }) {
     void dto;
+    const rows = this.prisma.refreshToken?.findMany
+      ? await this.prisma.refreshToken
+          .findMany({ where: { companionId, isRevoked: false }, select: { sid: true } })
+          .catch(() => [])
+      : [];
     await this.prisma.companion.update({
       where: { id: companionId },
-      data: { accountStatus: 'deactivated', isAvailable: false, isOnline: false },
+      data: {
+        accountStatus: 'deactivated',
+        isAvailable: false,
+        isOnline: false,
+        tokenVersion: { increment: 1 },
+      },
+    });
+    if (this.prisma.refreshToken?.updateMany) {
+      await this.prisma.refreshToken
+        .updateMany({
+          where: { companionId },
+          data: { isRevoked: true, revokedAt: new Date() },
+        })
+        .catch(() => {});
+    }
+    for (const row of rows) {
+      if (row.sid) await this.redisService?.revokeSid(row.sid, 1800).catch(() => {});
+    }
+    this.redisService?.emitSessionRevoked({
+      companionId,
+      all: true,
+      reason: 'account_deactivated',
     });
     return { success: true, message: 'Account deactivated successfully.' };
   }

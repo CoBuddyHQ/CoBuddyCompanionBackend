@@ -140,15 +140,20 @@ async function bootstrap() {
     fs.mkdirSync(uploadsPublicDir, { recursive: true });
   }
   const companionUploadsService = app.get(UploadsService);
-  app.use('/uploads/public', express.static(uploadsPublicDir), async (req: any, res: any, next: any) => {
-    if (req.method !== 'GET' && req.method !== 'HEAD') return next();
-    try {
-      const served = await companionUploadsService.streamPublicMedia(req.path || '', res);
-      if (!served) return next();
-    } catch {
-      next();
-    }
-  });
+  app.use(
+    '/uploads/public',
+    express.static(uploadsPublicDir, { maxAge: '365d', immutable: true }),
+    async (req: any, res: any, next: any) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+      try {
+        const served = await companionUploadsService.streamPublicMedia(req.path || '', res);
+        if (!served) return next();
+      } catch (err: any) {
+        logger.warn(`Public media fallback failed: ${err?.message || 'unknown'}`);
+        next();
+      }
+    },
+  );
 
   // ── GLOBAL PREFIX ─────────────────────────────────────────────────────────
   app.setGlobalPrefix('api/v1', {

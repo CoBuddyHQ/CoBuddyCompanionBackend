@@ -1,5 +1,5 @@
 import {
-  Controller, Get, Post, Body, Param, Query, UseGuards, HttpCode, HttpStatus,
+  Controller, Get, Post, Patch, Delete, Body, Param, Query, UseGuards, HttpCode, HttpStatus,
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth, ApiQuery } from '@nestjs/swagger';
 import { SessionsService } from './sessions.service';
@@ -334,6 +334,47 @@ export class SessionsController {
     });
   }
 
+  @Patch(':sessionId/chat/delivered')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Mark in-session chat messages as delivered' })
+  markChatDelivered(
+    @CurrentCompanion() c: JwtPayload,
+    @Param('sessionId') sessionId: string,
+    @Body() body?: { messageIds?: string[] },
+  ) {
+    return this.sessionsService.markChatDelivered(c.sub, sessionId, body?.messageIds);
+  }
+
+  @Patch(':sessionId/chat/read')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Mark in-session chat conversation as read' })
+  markChatRead(@CurrentCompanion() c: JwtPayload, @Param('sessionId') sessionId: string) {
+    return this.sessionsService.markChatRead(c.sub, sessionId);
+  }
+
+  @Patch(':sessionId/chat/:messageId')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Edit own in-session chat message within 15 minutes' })
+  editChatMessage(
+    @CurrentCompanion() c: JwtPayload,
+    @Param('sessionId') sessionId: string,
+    @Param('messageId') messageId: string,
+    @Body() body: { text: string },
+  ) {
+    return this.sessionsService.editChatMessage(c.sub, sessionId, messageId, body?.text);
+  }
+
+  @Delete(':sessionId/chat/:messageId')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Unsend / delete own in-session chat message' })
+  deleteChatMessage(
+    @CurrentCompanion() c: JwtPayload,
+    @Param('sessionId') sessionId: string,
+    @Param('messageId') messageId: string,
+  ) {
+    return this.sessionsService.deleteChatMessage(c.sub, sessionId, messageId);
+  }
+
   @Post(':sessionId/call/token')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Get secure call token for VoIP' })
@@ -357,9 +398,17 @@ export class SessionsController {
         | 'call_decline'
         | 'call_busy'
         | 'call_end'
+        | 'call_missed'
+        | 'call_cancel'
+        | 'call_expired'
+        | 'call_video_toggle'
+        | 'call_upgrade_request'
+        | 'call_upgrade_accept'
+        | 'call_upgrade_decline'
         | 'webrtc_offer'
         | 'webrtc_answer'
         | 'webrtc_ice';
+      callType?: 'audio' | 'video';
       data?: any;
     },
   ) {

@@ -167,6 +167,7 @@ model Companion {
   isOnline           Boolean            @default(false)
   lastActiveAt       DateTime?
   deletedAt          DateTime?
+  tokenVersion       Int                @default(0)
   createdAt          DateTime           @default(now())
   updatedAt          DateTime           @updatedAt
 
@@ -201,6 +202,7 @@ model Companion {
   moduleCompletions ModuleCompletion[]
   uploadedFiles     UploadedFile[]
 
+  @@index([accountStatus, verificationStatus, profileStatus, rating])
   @@map("companions")
 }
 
@@ -256,16 +258,21 @@ model OTPSession {
 }
 
 model RefreshToken {
-  id          String   @id @default(cuid())
-  companionId String
-  token       String   @unique
-  deviceId    String?
-  isRevoked   Boolean  @default(false)
-  expiresAt   DateTime
-  createdAt   DateTime @default(now())
+  id           String    @id @default(cuid())
+  companionId  String
+  sid          String?   @unique
+  token        String    @unique
+  deviceId     String?
+  deviceName   String?
+  isRevoked    Boolean   @default(false)
+  revokedAt    DateTime?
+  lastActiveAt DateTime?
+  expiresAt    DateTime
+  createdAt    DateTime  @default(now())
 
   companion Companion @relation(fields: [companionId], references: [id], onDelete: Cascade)
 
+  @@index([companionId])
   @@map("refresh_tokens")
 }
 

@@ -4,7 +4,11 @@ import { DashboardService } from './dashboard.service';
 describe('DashboardService announcements', () => {
   const previousAdminApiUrl = process.env.ADMIN_API_URL;
   const previousInternalSecret = process.env.INTERNAL_SERVICE_SECRET;
-  const service = new DashboardService({} as any);
+  let service: DashboardService;
+
+  beforeEach(() => {
+    service = new DashboardService({} as any);
+  });
 
   afterEach(() => {
     jest.restoreAllMocks();

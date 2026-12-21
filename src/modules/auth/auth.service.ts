@@ -6,15 +6,17 @@ import {
   ConflictException,
   ServiceUnavailableException,
   Logger,
+  Optional,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../prisma/prisma.service';
+import { RedisService } from '../../common/redis/redis.service';
 import { createScopedAppealToken } from '../../common/utils/appeal-token.util';
 import { QA_TEST_OTP, isReservedTestOtp, isTestOtpAllowed, isTestPhoneAllowlisted } from '../../common/utils/otp-test.util';
 import { extractCountryCode, isWeakPin } from '../../common/utils/field-validation.util';
 import * as bcrypt from 'bcrypt';
-import { randomInt } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
 import { sendMsg91Otp } from './msg91-otp';
 import { verifyMsg91WidgetPhone } from './msg91-widget';
 import {
@@ -36,6 +38,7 @@ export class AuthService {
     private prisma: PrismaService,
     private jwt: JwtService,
     private config: ConfigService,
+    @Optional() private redisService?: RedisService,
   ) {}
 
   // ── POST /auth/companion/otp/send ─────────────────────────────────────────
@@ -231,25 +234,72 @@ export class AuthService {
     });
     if (consumed.count !== 1) throw new UnauthorizedException('Refresh token already used');
 
-    const tokens = await this.generateTokens(tokenRecord.companion, tokenRecord.deviceId ?? undefined);
+    const tokens = await this.generateTokens(
+      tokenRecord.companion,
+      tokenRecord.deviceId ?? undefined,
+      (tokenRecord as any).deviceName ?? undefined,
+      (tokenRecord as any).sid ?? undefined,
+    );
     return tokens;
   }
 
   // ── POST /auth/companion/logout ───────────────────────────────────────────
 
-  async logout(companionId: string, deviceId?: string) {
+  async logout(companionId: string, deviceId?: string, currentSid?: string | null) {
+    let targetSids: string[] = [];
     if (deviceId) {
+      const rows = await this.prisma.refreshToken
+        .findMany({ where: { companionId, deviceId, isRevoked: false }, select: { sid: true } })
+        .catch(() => []);
+      targetSids = rows.map((r) => r.sid).filter(Boolean) as string[];
       await this.prisma.refreshToken.updateMany({
         where: { companionId, deviceId },
-        data: { isRevoked: true },
+        data: { isRevoked: true, revokedAt: new Date() },
+      });
+    } else if (currentSid) {
+      targetSids = [currentSid];
+      await this.prisma.refreshToken.updateMany({
+        where: { companionId, sid: currentSid },
+        data: { isRevoked: true, revokedAt: new Date() },
       });
     } else {
+      const rows = await this.prisma.refreshToken
+        .findMany({ where: { companionId, isRevoked: false }, select: { sid: true } })
+        .catch(() => []);
+      targetSids = rows.map((r) => r.sid).filter(Boolean) as string[];
       await this.prisma.refreshToken.updateMany({
         where: { companionId },
-        data: { isRevoked: true },
+        data: { isRevoked: true, revokedAt: new Date() },
       });
     }
+    for (const sid of targetSids) {
+      await this.redisService?.revokeSid(sid, 1800).catch(() => {});
+      this.redisService?.emitSessionRevoked({ companionId, sid, reason: 'logout' });
+    }
     return { message: 'Logged out successfully' };
+  }
+
+  // ── POST /auth/companion/logout-all ───────────────────────────────────────
+
+  async logoutAll(companionId: string) {
+    const rows = await this.prisma.refreshToken
+      .findMany({ where: { companionId, isRevoked: false }, select: { sid: true } })
+      .catch(() => []);
+    await this.prisma.refreshToken.updateMany({
+      where: { companionId },
+      data: { isRevoked: true, revokedAt: new Date() },
+    });
+    await this.prisma.companion
+      .update({
+        where: { id: companionId },
+        data: { tokenVersion: { increment: 1 } },
+      })
+      .catch(() => {});
+    for (const row of rows) {
+      if (row.sid) await this.redisService?.revokeSid(row.sid, 1800).catch(() => {});
+    }
+    this.redisService?.emitSessionRevoked({ companionId, all: true, reason: 'logout_all' });
+    return { message: 'Logged out from all devices' };
   }
 
   // ── POST /auth/companion/pin/set ──────────────────────────────────────────
@@ -312,14 +362,23 @@ export class AuthService {
     return `${cc} ••••••${last4}`;
   }
 
-  private async generateTokens(companion: any, deviceId?: string, deviceName?: string) {
+  private async generateTokens(
+    companion: any,
+    deviceId?: string,
+    deviceName?: string,
+    existingSid?: string,
+  ) {
+    const sid = existingSid || randomUUID();
+    const tokenVersion = Number((companion as any).tokenVersion ?? 0);
     const payload: JwtPayload = {
       sub: companion.id,
       phone: companion.phone,
       accountStatus: companion.accountStatus,
+      sid,
+      tv: tokenVersion,
     };
 
-    const jwtExpiresIn = String(this.config.get('JWT_EXPIRES_IN') || '30d').trim();
+    const jwtExpiresIn = String(this.config.get('JWT_EXPIRES_IN') || '15m').trim();
     const accessToken = this.jwt.sign(payload, {
       secret: this.config.get('JWT_SECRET'),
       expiresIn: jwtExpiresIn as any,
@@ -332,8 +391,11 @@ export class AuthService {
     await this.prisma.refreshToken.create({
       data: {
         companionId: companion.id,
+        sid: existingSid ? randomUUID() : sid,
         token: refreshTokenValue,
         deviceId: deviceId ?? null,
+        deviceName: deviceName ?? null,
+        lastActiveAt: new Date(),
         expiresAt: refreshExpiry,
       },
     });

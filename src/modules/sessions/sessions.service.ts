@@ -875,6 +875,19 @@ export class SessionsService {
         text: m.text,
         attachmentUrl: m.attachmentUrl,
         attachmentType: m.attachmentType,
+        isRead: Boolean(m.isRead),
+        deliveredAt: m.deliveredAt || null,
+        readAt: m.readAt || null,
+        editedAt: m.editedAt || null,
+        isDeleted: Boolean(m.isDeleted),
+        deletedAt: m.deletedAt || null,
+        status: m.isDeleted
+          ? 'deleted'
+          : m.readAt || m.isRead
+          ? 'read'
+          : m.deliveredAt
+          ? 'delivered'
+          : m.status || 'sent',
         timestamp: m.createdAt,
         createdAt: m.createdAt,
       }));
@@ -983,6 +996,13 @@ export class SessionsService {
       text: savedMsg.text,
       attachmentUrl: savedMsg.attachmentUrl || attachmentUrl,
       attachmentType: savedMsg.attachmentType || attachmentType,
+      isRead: Boolean(savedMsg.isRead),
+      deliveredAt: savedMsg.deliveredAt || null,
+      readAt: savedMsg.readAt || null,
+      editedAt: savedMsg.editedAt || null,
+      isDeleted: Boolean(savedMsg.isDeleted),
+      deletedAt: savedMsg.deletedAt || null,
+      status: savedMsg.status || 'sent',
       timestamp: savedMsg.createdAt,
       createdAt: savedMsg.createdAt,
     };
@@ -992,6 +1012,127 @@ export class SessionsService {
     }
 
     return resultMsg;
+  }
+
+  private async resolveCanonicalConversationId(companionId: string, sessionId: string) {
+    const session = await this.findSessionOrThrow(companionId, sessionId);
+    const bookingId = session.requestId || session.id;
+    const customerBackendUrl = (process.env.CUSTOMER_API_URL || 'http://customer-backend:4002').replace(/\/+$/, '');
+    const internalSecret = process.env.INTERNAL_SERVICE_SECRET;
+    if (!internalSecret) {
+      throw new ServiceUnavailableException('Chat service is temporarily unconfigured');
+    }
+    const convRes = await fetch(
+      `${customerBackendUrl}/api/v1/internal/chat/companion/${companionId}/booking/${bookingId}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Internal-Service-Key': internalSecret,
+        },
+        signal: AbortSignal.timeout(12000),
+      },
+    );
+    if (!convRes.ok) {
+      throw new BadRequestException('Failed to resolve conversation with customer service');
+    }
+    const convData = await convRes.json();
+    const convPayload = convData.data || convData;
+    const conversationId = convPayload.id || convPayload.conversationId;
+    return { session, conversationId, customerBackendUrl, internalSecret };
+  }
+
+  async markChatDelivered(companionId: string, sessionId: string, messageIds?: string[]) {
+    const { conversationId, customerBackendUrl, internalSecret } =
+      await this.resolveCanonicalConversationId(companionId, sessionId);
+    const res = await fetch(
+      `${customerBackendUrl}/api/v1/internal/chat/companion/${companionId}/conversations/${conversationId}/delivered`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Internal-Service-Key': internalSecret,
+        },
+        body: JSON.stringify({ messageIds }),
+        signal: AbortSignal.timeout(8000),
+      },
+    );
+    return res.ok ? res.json() : { success: false };
+  }
+
+  async markChatRead(companionId: string, sessionId: string) {
+    const { conversationId, customerBackendUrl, internalSecret } =
+      await this.resolveCanonicalConversationId(companionId, sessionId);
+    const res = await fetch(
+      `${customerBackendUrl}/api/v1/internal/chat/companion/${companionId}/conversations/${conversationId}/read`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Internal-Service-Key': internalSecret,
+        },
+        signal: AbortSignal.timeout(8000),
+      },
+    );
+    return res.ok ? res.json() : { success: false };
+  }
+
+  async editChatMessage(companionId: string, sessionId: string, messageId: string, text: string) {
+    const cleanText = String(text || '').trim();
+    if (!cleanText) throw new BadRequestException('Message text cannot be empty');
+    const { session, conversationId, customerBackendUrl, internalSecret } =
+      await this.resolveCanonicalConversationId(companionId, sessionId);
+    const res = await fetch(
+      `${customerBackendUrl}/api/v1/internal/chat/companion/${companionId}/conversations/${conversationId}/messages/${encodeURIComponent(messageId)}`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Internal-Service-Key': internalSecret,
+        },
+        body: JSON.stringify({ text: cleanText }),
+        signal: AbortSignal.timeout(12000),
+      },
+    );
+    if (!res.ok) {
+      const errJson = await res.json().catch(() => null);
+      throw new BadRequestException(errJson?.message || 'Unable to edit message');
+    }
+    const json = await res.json();
+    const message = json?.data || json;
+    this.sessionGateway?.emitToSession(session.id, 'message_edited', {
+      conversationId,
+      sessionId: session.id,
+      message,
+    });
+    return message;
+  }
+
+  async deleteChatMessage(companionId: string, sessionId: string, messageId: string) {
+    const { session, conversationId, customerBackendUrl, internalSecret } =
+      await this.resolveCanonicalConversationId(companionId, sessionId);
+    const res = await fetch(
+      `${customerBackendUrl}/api/v1/internal/chat/companion/${companionId}/conversations/${conversationId}/messages/${encodeURIComponent(messageId)}`,
+      {
+        method: 'DELETE',
+        headers: {
+          'X-Internal-Service-Key': internalSecret,
+        },
+        signal: AbortSignal.timeout(12000),
+      },
+    );
+    if (!res.ok) {
+      const errJson = await res.json().catch(() => null);
+      throw new BadRequestException(errJson?.message || 'Unable to unsend message');
+    }
+    const json = await res.json();
+    const payload = json?.data || json;
+    this.sessionGateway?.emitToSession(session.id, 'message_deleted', {
+      ...payload,
+      conversationId,
+      sessionId: session.id,
+    });
+    return payload;
   }
 
   async getCallToken(companionId: string, sessionId: string) {
@@ -1014,12 +1155,12 @@ export class SessionsService {
   async relayCallSignal(
     companionId: string,
     sessionId: string,
-    payload: { callId: string; event: string; data?: any },
+    payload: { callId: string; event: string; callType?: 'audio' | 'video'; data?: any },
   ) {
     if (!payload?.callId || !payload?.event) {
       throw new BadRequestException('callId and event are required');
     }
-    if (['call_accept', 'call_decline', 'call_end', 'call_busy'].includes(payload.event)) {
+    if (['call_accept', 'call_decline', 'call_end', 'call_busy', 'call_missed', 'call_cancel', 'call_expired'].includes(payload.event)) {
       clearPendingCompanionCall(companionId, payload.callId);
     }
     const session = await this.findSessionOrThrow(companionId, sessionId);
@@ -1039,9 +1180,11 @@ export class SessionsService {
     }
 
     const bookingId = session.requestId || session.id;
+    const callType: 'audio' | 'video' = payload.callType === 'video' ? 'video' : 'audio';
     const signal = {
       callId: payload.callId,
       event: payload.event,
+      callType,
       bookingId,
       sessionId: session.id,
       companionId,

@@ -5,9 +5,23 @@ import { resolvePublicBookingRef } from '../../common/utils/booking-ref.util';
 // Simple in-memory TTL cache (companionId → { data, expiresAt })
 const dashboardCache = new Map<string, { data: any; expiresAt: number }>();
 const CACHE_TTL_MS = 30_000; // 30 seconds
+const ANNOUNCEMENTS_CACHE_TTL_MS = 60_000;
+
+function pruneDashboardCache() {
+  if (dashboardCache.size < 500) return;
+  const now = Date.now();
+  for (const [k, v] of dashboardCache) {
+    if (v.expiresAt <= now) dashboardCache.delete(k);
+  }
+  if (dashboardCache.size >= 500) {
+    const oldest = dashboardCache.keys().next().value;
+    if (oldest !== undefined) dashboardCache.delete(oldest);
+  }
+}
 
 @Injectable()
 export class DashboardService {
+  private announcementsCache: { key: string; data: any; expiresAt: number } | null = null;
   constructor(private prisma: PrismaService) {}
 
   async getDashboardData(companionId: string) {
@@ -39,40 +53,47 @@ export class DashboardService {
     const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
     const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
 
-    const [monthTxs, todayTxs, pendingTxs, weekPayouts] = await Promise.all([
-      this.prisma.earningsTransaction.findMany({
+    const [monthAgg, todayAgg, pendingAgg, weekAgg] = await Promise.all([
+      this.prisma.earningsTransaction.aggregate({
+        _sum: { amount: true },
         where: {
           companionId,
           createdAt: { gte: monthStart },
           type: { in: ['session_earning', 'extension_earning', 'safety_bonus'] },
           status: { not: 'on_hold' },
+          amount: { gt: 0 },
         },
       }),
-      this.prisma.earningsTransaction.findMany({
+      this.prisma.earningsTransaction.aggregate({
+        _sum: { amount: true },
         where: {
           companionId,
           createdAt: { gte: todayStart },
           type: { in: ['session_earning', 'extension_earning', 'safety_bonus'] },
           status: { not: 'on_hold' },
+          amount: { gt: 0 },
         },
       }),
-      this.prisma.earningsTransaction.findMany({
-        where: { companionId, status: 'pending_review' },
+      this.prisma.earningsTransaction.aggregate({
+        _sum: { amount: true },
+        where: { companionId, status: 'pending_review', amount: { gt: 0 } },
       }),
-      this.prisma.earningsTransaction.findMany({
+      this.prisma.earningsTransaction.aggregate({
+        _sum: { amount: true },
         where: {
           companionId,
           createdAt: { gte: new Date(now.getTime() - 7 * 86400000) },
           type: { in: ['session_earning', 'extension_earning', 'safety_bonus'] },
           status: { in: ['payout_eligible', 'approved'] },
+          amount: { gt: 0 },
         },
       }),
     ]);
 
-    const totalEarnedThisMonth = monthTxs.reduce((sum, t) => sum + Math.max(0, Number(t.amount)), 0);
-    const todayEarnings = todayTxs.reduce((sum, t) => sum + Math.max(0, Number(t.amount)), 0);
-    const pendingEarnings = pendingTxs.reduce((sum, t) => sum + Math.max(0, Number(t.amount)), 0);
-    const thisWeekEarnings = weekPayouts.reduce((sum, t) => sum + Math.max(0, Number(t.amount)), 0);
+    const totalEarnedThisMonth = Math.max(0, Number(monthAgg._sum.amount ?? 0));
+    const todayEarnings = Math.max(0, Number(todayAgg._sum.amount ?? 0));
+    const pendingEarnings = Math.max(0, Number(pendingAgg._sum.amount ?? 0));
+    const thisWeekEarnings = Math.max(0, Number(weekAgg._sum.amount ?? 0));
 
     const result = {
       companion: {
@@ -100,6 +121,7 @@ export class DashboardService {
     };
 
     // Store in cache for 30 seconds
+    pruneDashboardCache();
     dashboardCache.set(companionId, { data: result, expiresAt: Date.now() + CACHE_TTL_MS });
     return result;
   }
@@ -134,6 +156,14 @@ export class DashboardService {
     if (!adminUrl || !internalSecret) {
       throw new ServiceUnavailableException('Admin announcement access is not configured.');
     }
+    const cacheKey = `${adminUrl}|${internalSecret.length}`;
+    if (
+      this.announcementsCache &&
+      this.announcementsCache.key === cacheKey &&
+      Date.now() < this.announcementsCache.expiresAt
+    ) {
+      return this.announcementsCache.data;
+    }
 
     try {
       const res = await fetch(`${adminUrl}/api/internal/announcements/companions/active`, {
@@ -156,7 +186,13 @@ export class DashboardService {
             ? payload.announcements
             : null;
       if (!announcements) throw new Error('Admin announcement service returned an invalid payload');
-      return { announcements };
+      const result = { announcements };
+      this.announcementsCache = {
+        key: cacheKey,
+        data: result,
+        expiresAt: Date.now() + ANNOUNCEMENTS_CACHE_TTL_MS,
+      };
+      return result;
     } catch {
       throw new ServiceUnavailableException('Announcements are temporarily unavailable.');
     }

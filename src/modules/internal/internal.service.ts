@@ -246,7 +246,8 @@ export class InternalService {
         id,
         accountStatus: 'active',
         verificationStatus: 'approved',
-        profileStatus: 'published',
+        profileStatus: { in: ['approved', 'published'] },
+        deletedAt: null,
       },
       include: {
         serviceAreas: true,
@@ -1129,16 +1130,21 @@ export class InternalService {
       where: { id: targetId },
       data: {
         accountStatus: newStatus,
-        ...(payload.isBanned ? {} : { deletedAt: null }),
+        ...(payload.isBanned ? { tokenVersion: { increment: 1 } } : { deletedAt: null }),
       },
     });
 
     if (payload.isBanned) {
-      // Immediately revoke all active refresh tokens to force logout
+      // Immediately revoke all active refresh tokens and force-disconnect sockets
       await this.prisma.refreshToken.updateMany({
         where: { companionId: targetId, isRevoked: false },
-        data: { isRevoked: true },
+        data: { isRevoked: true, revokedAt: new Date() },
       }).catch(() => {});
+      this.notificationsGateway?.forceDisconnectRevokedSession?.({
+        companionId: targetId,
+        all: true,
+        reason: 'account_suspended',
+      });
 
       // Notify companion via push/in-app
       const notif = await this.prisma.notification.create({
@@ -1273,7 +1279,7 @@ export class InternalService {
     });
 
     if (session && this.sessionGateway) {
-      this.sessionGateway.emitToSession(session.id, 'receive_message', {
+      const chatMsg = {
         id: body.message.id,
         clientMessageId: body.message.clientMessageId,
         conversationId: body.conversationId,
@@ -1283,7 +1289,21 @@ export class InternalService {
         text: body.message.text,
         attachmentUrl: body.message.attachmentUrl,
         attachmentType: body.message.attachmentType,
+        isRead: Boolean(body.message.isRead),
+        deliveredAt: body.message.deliveredAt || null,
+        readAt: body.message.readAt || null,
+        editedAt: body.message.editedAt || null,
+        isDeleted: Boolean(body.message.isDeleted),
+        deletedAt: body.message.deletedAt || null,
+        status: body.message.status || (body.message.readAt || body.message.isRead ? 'read' : body.message.deliveredAt ? 'delivered' : 'sent'),
         timestamp: body.message.createdAt || new Date().toISOString(),
+        createdAt: body.message.createdAt || new Date().toISOString(),
+      };
+      this.sessionGateway.emitToSession(session.id, 'receive_message', chatMsg);
+      this.notificationsGateway?.emitChatEvent?.(session.companionId, 'new_message', {
+        ...chatMsg,
+        sessionId: session.id,
+        bookingId: body.bookingId,
       });
       this.logger.log(`[S2S Chat Relay] Relayed message ${body.message.id} to session ${session.id} room`);
       return { success: true, sessionId: session.id };
@@ -1306,7 +1326,43 @@ export class InternalService {
     return { success: false, reason: 'Session not found' };
   }
 
-  // ── S2S: Inbound Voice Call Signal Relay from Customer Backend ──
+  // ── S2S: Inbound Chat Lifecycle Event (delivered/read/edited/deleted) ─────
+  async handleChatEvent(body: {
+    companionId?: string;
+    bookingId?: string;
+    conversationId?: string;
+    event: string;
+    payload: any;
+  }) {
+    if (!body?.event) {
+      throw new BadRequestException('event is required');
+    }
+    const session = body.bookingId
+      ? await this.prisma.session.findFirst({
+          where: { OR: [{ requestId: body.bookingId }, { id: body.bookingId }] },
+          select: { id: true, companionId: true },
+        })
+      : null;
+
+    const companionId = session?.companionId || body.companionId;
+    if (session && this.sessionGateway) {
+      this.sessionGateway.emitToSession(session.id, body.event, {
+        ...(body.payload || {}),
+        sessionId: session.id,
+        conversationId: body.conversationId || body.payload?.conversationId,
+      });
+    }
+    if (companionId) {
+      this.notificationsGateway?.emitChatEvent?.(companionId, body.event, {
+        ...(body.payload || {}),
+        sessionId: session?.id,
+        conversationId: body.conversationId || body.payload?.conversationId,
+      });
+    }
+    return { success: true, delivered: Boolean(session || companionId) };
+  }
+
+  // ── S2S: Inbound Voice/Video Call Signal Relay from Customer Backend ───────
   async handleCallRelay(body: {
     companionId?: string;
     bookingId?: string;

@@ -4,14 +4,17 @@ import {
   SubscribeMessage,
   OnGatewayConnection,
   OnGatewayDisconnect,
+  OnGatewayInit,
   ConnectedSocket,
 } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
-import { Logger, Optional } from '@nestjs/common';
+import { Logger, OnModuleDestroy, Optional } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { parseCorsOrigin } from '../../config/redis';
 import { FcmService } from './fcm.service';
+import { PrismaService } from '../../prisma/prisma.service';
+import { RedisService, SessionRevocationEvent } from '../../common/redis/redis.service';
 
 @WebSocketGateway({
   cors: {
@@ -19,20 +22,50 @@ import { FcmService } from './fcm.service';
     credentials: true,
   },
 })
-export class NotificationsGateway implements OnGatewayConnection, OnGatewayDisconnect {
+export class NotificationsGateway
+  implements OnGatewayConnection, OnGatewayDisconnect, OnGatewayInit, OnModuleDestroy
+{
   @WebSocketServer()
   server: Server;
 
   private readonly logger = new Logger(NotificationsGateway.name);
-  
-  // Mapping of companionId -> Set<socketId>
   private connectedCompanions = new Map<string, Set<string>>();
+  private unsubscribeRevocation: (() => void) | null = null;
 
   constructor(
     private readonly jwtService: JwtService,
     private readonly configService: ConfigService,
     @Optional() private readonly fcmService?: FcmService,
+    @Optional() private readonly prisma?: PrismaService,
+    @Optional() private readonly redisService?: RedisService,
   ) {}
+
+  afterInit() {
+    if (this.redisService && !this.unsubscribeRevocation) {
+      this.unsubscribeRevocation = this.redisService.onSessionRevoked((event) => {
+        this.forceDisconnectRevokedSession(event);
+      });
+    }
+  }
+
+  onModuleDestroy() {
+    this.unsubscribeRevocation?.();
+    this.unsubscribeRevocation = null;
+  }
+
+  forceDisconnectRevokedSession(event: SessionRevocationEvent) {
+    if (!this.server) return;
+    const room =
+      event.sid && !event.all ? `sid_${event.sid}` : `companion_${event.companionId}`;
+    this.server.to(room).emit('session_revoked', {
+      reason: event.reason || 'session_revoked',
+      sid: event.sid || null,
+      all: Boolean(event.all),
+    });
+    if (typeof (this.server.in(room) as any)?.disconnectSockets === 'function') {
+      (this.server.in(room) as any).disconnectSockets(true);
+    }
+  }
 
   async handleConnection(client: Socket) {
     try {
@@ -43,23 +76,61 @@ export class NotificationsGateway implements OnGatewayConnection, OnGatewayDisco
       const [type, token] = tokenStr.split(' ');
       const actualToken = type === 'Bearer' ? token : tokenStr;
 
-      const payload = await this.jwtService.verifyAsync(actualToken, {
+      const payload: any = await this.jwtService.verifyAsync(actualToken, {
         secret: this.configService.get<string>('JWT_SECRET'),
       });
 
       const companionId = payload.sub;
+      const sid = payload.sid ? String(payload.sid) : null;
+
+      if (sid && this.redisService && (await this.redisService.isSidRevoked(sid))) {
+        client.emit('session_revoked', { reason: 'session_revoked', sid, all: false });
+        client.disconnect();
+        return;
+      }
+      if (this.prisma?.companion?.findUnique) {
+        const companion = await this.prisma.companion
+          .findUnique({
+            where: { id: companionId },
+            select: { accountStatus: true, deletedAt: true, tokenVersion: true },
+          })
+          .catch(() => null);
+        if (!companion || companion.deletedAt || companion.accountStatus !== 'active') {
+          client.emit('session_revoked', { reason: 'account_inactive', sid, all: true });
+          client.disconnect();
+          return;
+        }
+        if (Number(payload.tv ?? 0) < Number((companion as any).tokenVersion ?? 0)) {
+          client.emit('session_revoked', { reason: 'logout_all', sid, all: true });
+          client.disconnect();
+          return;
+        }
+      }
+      if (sid && this.prisma?.refreshToken?.findUnique) {
+        const sess = await this.prisma.refreshToken
+          .findUnique({ where: { sid }, select: { isRevoked: true, expiresAt: true } })
+          .catch(() => null);
+        if (!sess || sess.isRevoked || sess.expiresAt < new Date()) {
+          client.emit('session_revoked', { reason: 'session_revoked', sid, all: false });
+          client.disconnect();
+          return;
+        }
+      }
+
       client.data.companionId = companionId;
+      client.data.sid = sid;
       if (typeof client.join === 'function') {
         await client.join(`companion_${companionId}`);
+        if (sid) await client.join(`sid_${sid}`);
       }
 
       if (!this.connectedCompanions.has(companionId)) {
         this.connectedCompanions.set(companionId, new Set());
       }
-      this.connectedCompanions.get(companionId).add(client.id);
+      this.connectedCompanions.get(companionId)!.add(client.id);
 
       this.logger.log(`Client connected: ${client.id} (Companion: ${companionId})`);
-    } catch (err) {
+    } catch {
       this.logger.warn(`Unauthorized connection attempt: ${client.id}`);
       client.disconnect();
     }
@@ -68,8 +139,8 @@ export class NotificationsGateway implements OnGatewayConnection, OnGatewayDisco
   handleDisconnect(client: Socket) {
     const companionId = client.data.companionId;
     if (companionId && this.connectedCompanions.has(companionId)) {
-      this.connectedCompanions.get(companionId).delete(client.id);
-      if (this.connectedCompanions.get(companionId).size === 0) {
+      this.connectedCompanions.get(companionId)!.delete(client.id);
+      if (this.connectedCompanions.get(companionId)!.size === 0) {
         this.connectedCompanions.delete(companionId);
       }
     }
@@ -81,25 +152,15 @@ export class NotificationsGateway implements OnGatewayConnection, OnGatewayDisco
     client.emit('pong', { timestamp: new Date().toISOString() });
   }
 
-  // Called by other services (e.g. RequestsService) to alert the companion
   emitNewBookingRequest(companionId: string, requestData: any) {
-    const sockets = this.connectedCompanions.get(companionId);
-    if (sockets) {
-      sockets.forEach(socketId => {
-        this.server.to(socketId).emit('new_booking_request', requestData);
-      });
-      this.logger.log(`Emitted new_booking_request to companion ${companionId}`);
-    } else {
-      this.logger.log(`Could not emit to ${companionId}: Not connected via WS`);
+    if (this.server && companionId) {
+      this.server.to(`companion_${companionId}`).emit('new_booking_request', requestData);
     }
   }
 
   emitNotification(companionId: string, notificationData: any) {
-    const sockets = this.connectedCompanions.get(companionId);
-    if (sockets) {
-      sockets.forEach(socketId => {
-        this.server.to(socketId).emit('notification', notificationData);
-      });
+    if (this.server && companionId) {
+      this.server.to(`companion_${companionId}`).emit('notification', notificationData);
     }
     if (this.fcmService && notificationData?.title) {
       const category = String(notificationData.category || notificationData.type || 'system');
@@ -132,20 +193,25 @@ export class NotificationsGateway implements OnGatewayConnection, OnGatewayDisco
   }
 
   emitSessionUpdated(companionId: string, session: { sessionId: string; status: string }) {
-    for (const socketId of this.connectedCompanions.get(companionId) ?? []) {
-      this.server.to(socketId).emit('session_updated', session);
+    if (this.server && companionId) {
+      this.server.to(`companion_${companionId}`).emit('session_updated', session);
     }
   }
 
   emitBookingUpdated(companionId: string, bookingData?: any) {
-    for (const socketId of this.connectedCompanions.get(companionId) ?? []) {
-      this.server.to(socketId).emit('booking_updated', bookingData || {});
+    if (this.server && companionId) {
+      this.server.to(`companion_${companionId}`).emit('booking_updated', bookingData || {});
+    }
+  }
+
+  emitChatEvent(companionId: string, event: string, payload: any) {
+    if (this.server && companionId) {
+      this.server.to(`companion_${companionId}`).emit(event, payload);
     }
   }
 
   emitCallSignal(companionId: string, signal: any) {
     if (this.server && companionId) {
-      // Emit once to the companion room to prevent duplicate call_signal / incoming_call events.
       this.server.to(`companion_${companionId}`).emit('call_signal', signal);
       if (signal?.event === 'call_initiate') {
         this.server.to(`companion_${companionId}`).emit('incoming_call', signal);

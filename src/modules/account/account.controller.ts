@@ -4,6 +4,7 @@ import {
   Put,
   Post,
   Delete,
+  Param,
   Body,
   Headers,
   UseGuards,
@@ -93,6 +94,22 @@ export class AccountController {
   @ApiOperation({ summary: 'Update app language setting' })
   updateLanguage(@CurrentCompanion() c: JwtPayload, @Body() dto: { language: string }) {
     return this.accountService.updateLanguage(c.sub, dto);
+  }
+
+  /** GET /companion/account/sessions */
+  @UseGuards(JwtAuthGuard)
+  @Get('sessions')
+  @ApiOperation({ summary: 'Get active logged-in companion device sessions' })
+  getActiveSessions(@CurrentCompanion() c: JwtPayload) {
+    return this.accountService.getActiveSessions(c.sub, c.sid);
+  }
+
+  /** DELETE /companion/account/sessions/:id */
+  @UseGuards(JwtAuthGuard)
+  @Delete('sessions/:id')
+  @ApiOperation({ summary: 'Revoke a companion device session (use "others" for all other devices)' })
+  revokeSession(@CurrentCompanion() c: JwtPayload, @Param('id') id: string) {
+    return this.accountService.revokeSession(c.sub, id, c.sid);
   }
 
   /** POST /companion/account/deactivate — Endpoints.ACCOUNT.DEACTIVATE */
