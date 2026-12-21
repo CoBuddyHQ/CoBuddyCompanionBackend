@@ -145,15 +145,10 @@ export class NotificationsGateway implements OnGatewayConnection, OnGatewayDisco
 
   emitCallSignal(companionId: string, signal: any) {
     if (this.server && companionId) {
+      // Emit once to the companion room to prevent duplicate call_signal / incoming_call events.
       this.server.to(`companion_${companionId}`).emit('call_signal', signal);
       if (signal?.event === 'call_initiate') {
         this.server.to(`companion_${companionId}`).emit('incoming_call', signal);
-      }
-      for (const socketId of this.connectedCompanions.get(companionId) ?? []) {
-        this.server.to(socketId).emit('call_signal', signal);
-        if (signal?.event === 'call_initiate') {
-          this.server.to(socketId).emit('incoming_call', signal);
-        }
       }
     }
   }

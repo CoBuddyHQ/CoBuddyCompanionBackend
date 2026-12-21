@@ -1330,15 +1330,16 @@ export class InternalService {
 
     const enrichedSignal = {
       ...body.signal,
+      ...(body.signal.event === 'call_initiate' && !body.signal.expiresAt
+        ? { expiresAt: new Date(Date.now() + 45_000).toISOString() }
+        : {}),
       sessionId: session?.id || body.signal.sessionId || body.bookingId,
       fromName: body.signal.fromName || session?.customerInitials || 'Customer',
     };
 
     recordPendingCompanionCallSignal(companionId, enrichedSignal);
     this.notificationsGateway?.emitCallSignal?.(companionId, enrichedSignal);
-    if (session?.id && this.sessionGateway) {
-      this.sessionGateway.emitToSession(session.id, 'call_signal', enrichedSignal);
-    }
+    // Avoid emitting duplicate call_signal on sessionGateway when NotificationsGateway already handles companion room delivery.
     return { delivered: true, companionId, sessionId: session?.id, event: enrichedSignal.event };
   }
 

@@ -55,15 +55,21 @@ const pendingCompanionCalls = new Map<string, { signal: any; expiresAt: number }
 export function recordPendingCompanionCallSignal(companionId: string, signal: any): void {
   if (!companionId || !signal?.event) return;
   if (signal.event === 'call_initiate') {
+    const withExpiry = signal.expiresAt
+      ? signal
+      : { ...signal, expiresAt: new Date(Date.now() + 45_000).toISOString() };
     pendingCompanionCalls.set(companionId, {
-      signal,
+      signal: withExpiry,
       expiresAt: Date.now() + 45_000,
     });
   } else if (
     signal.event === 'call_accept' ||
     signal.event === 'call_decline' ||
     signal.event === 'call_end' ||
-    signal.event === 'call_busy'
+    signal.event === 'call_busy' ||
+    signal.event === 'call_missed' ||
+    signal.event === 'call_cancel' ||
+    signal.event === 'call_expired'
   ) {
     const existing = pendingCompanionCalls.get(companionId);
     if (existing && (!signal.callId || existing.signal?.callId === signal.callId)) {

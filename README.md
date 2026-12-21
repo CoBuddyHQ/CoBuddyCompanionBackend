@@ -378,3 +378,12 @@ npm run lint
 * **Payout Safety (`earnings.service.ts`, `payments.service.ts`)**: Restricted `autoClearEligibleEarnings` to credit rows (`type: { not: 'payout_transfer' }`); added per-companion `pg_advisory_xact_lock` and immediate `status: 'approved'` balance reservation in `requestPayout`; mapped RazorpayX statuses safely to Prisma `PayoutStatus` enum; added idempotent `payout_transfer` reversal on `payout.failed`/`payout.reversed`.
 * **KYC & Gallery Fixes (`kyc.service.ts`, `profile.service.ts`)**: Persisted missing `maskedBankAccount`/`bankIfsc`/`bankHolderName` on direct `verifyBank`; stopped sending empty `idDocumentUrl` string to Admin for DigiLocker cases; removed `take: 5` cap and added `orderBy: { sortOrder: 'asc' }` on public companion gallery queries.
 * **Verification**: `tsc --noEmit` exit `0`; `kyc/` + `payments/` + `earnings/` + `profile/` Jest **8/8 suites (50/50 PASS)**. Azure deploy: `50679547859` (**success**). Published apps: [Companion v1.0.99](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.99) (run `50729446166` **success**) · [Customer v1.0.44](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.44).
+
+
+---
+
+## 15. December 21, 2026 (Batch 3) — Call Signal Dedup, Single-Emit & Expiry
+
+* **Single-Emit & Pending Call Expiry (`notifications.gateway.ts`, `internal.service.ts`, `call-ice.util.ts`)**: Removed duplicate per-socket `call_signal`/`incoming_call` emit loop and redundant `sessionGateway` relay emit; added `expiresAt` (`+45s`) on `call_initiate`; and cleared pending calls on `call_missed`, `call_cancel`, and `call_expired`.
+* **Verification**: `tsc --noEmit` exit `0`; `sessions/` + `internal/` + `notifications/` Jest **9/9 suites (49/49 tests) PASS**. Paired published APKs: [Companion v1.0.101](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.101) · [Customer v1.0.48](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.48) *(next builds queued from Batch 3 pushes)*.
+* **External Infra Pending**: `TURN_URLS`/`TURN_USERNAME`/`TURN_CREDENTIAL` (cellular NAT traversal) and `google-services.json` (killed-app FCM call wake-up).
