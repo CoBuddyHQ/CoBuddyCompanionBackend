@@ -43,6 +43,7 @@ describe('WsJwtGuard live account status', () => {
     expect(client.data).toEqual({
       companion: {
         sub: 'companion-1',
+        sid: null,
         phone: 'current',
         accountStatus: 'active',
       },
