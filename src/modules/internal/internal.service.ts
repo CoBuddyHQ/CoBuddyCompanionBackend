@@ -1362,7 +1362,7 @@ export class InternalService {
     return { success: true, delivered: Boolean(session || companionId) };
   }
 
-  // ── S2S: Inbound Voice/Video Call Signal Relay from Customer Backend ───────
+  // ── S2S: Inbound Voice Call Signal Relay from Customer Backend ─────────────
   async handleCallRelay(body: {
     companionId?: string;
     bookingId?: string;

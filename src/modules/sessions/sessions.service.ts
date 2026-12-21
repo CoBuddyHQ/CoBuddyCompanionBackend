@@ -1155,7 +1155,7 @@ export class SessionsService {
   async relayCallSignal(
     companionId: string,
     sessionId: string,
-    payload: { callId: string; event: string; callType?: 'audio' | 'video'; data?: any },
+    payload: { callId: string; event: string; data?: any },
   ) {
     if (!payload?.callId || !payload?.event) {
       throw new BadRequestException('callId and event are required');
@@ -1180,11 +1180,9 @@ export class SessionsService {
     }
 
     const bookingId = session.requestId || session.id;
-    const callType: 'audio' | 'video' = payload.callType === 'video' ? 'video' : 'audio';
     const signal = {
       callId: payload.callId,
       event: payload.event,
-      callType,
       bookingId,
       sessionId: session.id,
       companionId,
