@@ -1,4 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
+import * as crypto from 'crypto';
+import { existsSync, readFileSync } from 'fs';
+import { basename, join } from 'path';
 
 export type FaceLivenessStatus = 'verified' | 'retry_required' | 'manual_review';
 export type PhotoMatchItemStatus = 'matched' | 'mismatch' | 'no_face' | 'manual_review';
@@ -11,6 +14,7 @@ export interface SelfieLivenessResult {
   singleFace: boolean | null;
   livenessScore: number | null;
   faceTemplateId: string | null;
+  isSandbox?: boolean;
   message: string;
 }
 
@@ -75,12 +79,207 @@ export class FaceVerificationService {
   }
 
   isConfigured(): boolean {
-    return Boolean(this.getServiceUrl());
+    return Boolean(this.getServiceUrl() || this.hasCashfreeConfig());
+  }
+
+  private hasCashfreeConfig(): boolean {
+    return Boolean(
+      process.env.CASHFREE_SECURE_ID_CLIENT_ID?.trim() &&
+        process.env.CASHFREE_SECURE_ID_CLIENT_SECRET?.trim() &&
+        process.env.CASHFREE_SECURE_ID_BASE_URL?.trim(),
+    );
+  }
+
+  private async loadSafeImageBytes(imageUrl: string): Promise<{ bytes: Buffer; mime: string; name: string } | null> {
+    const clean = String(imageUrl || '').trim();
+    if (!clean) return null;
+
+    if (clean.startsWith('/uploads/') || clean.startsWith('/api/v1/uploads/')) {
+      const safeName = basename(clean);
+      if (!/^[a-zA-Z0-9._-]+\.(jpe?g|jfif|png|webp)$/i.test(safeName)) return null;
+      const candidates = [
+        join(process.cwd(), 'uploads', 'kyc', 'selfies', safeName),
+        join(process.cwd(), 'uploads', safeName),
+      ];
+      const match = candidates.find((p) => existsSync(p));
+      if (!match) return null;
+      return {
+        bytes: readFileSync(match),
+        mime: safeName.toLowerCase().endsWith('.png')
+          ? 'image/png'
+          : safeName.toLowerCase().endsWith('.webp')
+            ? 'image/webp'
+            : 'image/jpeg',
+        name: safeName,
+      };
+    }
+
+    try {
+      const parsed = new URL(clean);
+      if (parsed.protocol !== 'https:') return null;
+      const res = await fetch(parsed.toString(), { signal: AbortSignal.timeout(8_000) });
+      if (!res.ok) return null;
+      const arr = await res.arrayBuffer();
+      if (arr.byteLength === 0 || arr.byteLength > 5 * 1024 * 1024) return null;
+      const mime = String(res.headers.get('content-type') || 'image/jpeg').split(';')[0].trim();
+      return { bytes: Buffer.from(arr), mime: mime || 'image/jpeg', name: 'selfie.jpg' };
+    } catch {
+      return null;
+    }
+  }
+
+  private async verifyWithCashfreeFaceLiveness(imageUrl: string): Promise<SelfieLivenessResult> {
+    const baseUrl = (process.env.CASHFREE_SECURE_ID_BASE_URL || '').trim().replace(/\/+$/, '');
+    const isSandbox =
+      process.env.NODE_ENV !== 'production' || /sandbox\.cashfree\.com/i.test(baseUrl);
+    const loaded = await this.loadSafeImageBytes(imageUrl);
+    if (!loaded) {
+      return {
+        configured: true,
+        provider: 'cashfree_face_liveness',
+        status: 'manual_review',
+        isLive: null,
+        singleFace: null,
+        livenessScore: null,
+        faceTemplateId: null,
+        isSandbox,
+        message: 'Selfie could not be read securely for automated liveness. Queued for manual review.',
+      };
+    }
+
+    const form = new FormData();
+    form.append('verification_id', `cb_cp_${crypto.randomBytes(8).toString('hex')}`);
+    form.append('image', new Blob([new Uint8Array(loaded.bytes)], { type: loaded.mime }), loaded.name);
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const res = await fetch(`${baseUrl}/face-liveness`, {
+        method: 'POST',
+        headers: {
+          'x-client-id': process.env.CASHFREE_SECURE_ID_CLIENT_ID!.trim(),
+          'x-client-secret': process.env.CASHFREE_SECURE_ID_CLIENT_SECRET!.trim(),
+          'x-api-version': (process.env.CASHFREE_SECURE_ID_API_VERSION || '2024-12-01').trim(),
+        },
+        body: form,
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        this.logger.warn(`Cashfree face-liveness returned HTTP ${res.status}.`);
+        return {
+          configured: true,
+          provider: 'cashfree_face_liveness',
+          status: 'manual_review',
+          isLive: null,
+          singleFace: null,
+          livenessScore: null,
+          faceTemplateId: null,
+          isSandbox,
+          message: 'Automated liveness check could not confirm right now. Queued for manual review.',
+        };
+      }
+      const data: any = await res.json();
+      const providerStatus = String(data?.status || '').toUpperCase();
+      const livenessScore =
+        typeof data?.liveness_score === 'number' && Number.isFinite(data.liveness_score)
+          ? data.liveness_score
+          : null;
+      const isLive = typeof data?.liveness === 'boolean' ? data.liveness : null;
+      const threshold = this.getLivenessThreshold();
+
+      if (providerStatus === 'MULTIPLE_FACES_DETECTED') {
+        return {
+          configured: true,
+          provider: 'cashfree_face_liveness',
+          status: 'retry_required',
+          isLive: false,
+          singleFace: false,
+          livenessScore,
+          faceTemplateId: null,
+          isSandbox,
+          message: 'Multiple faces detected. Ensure only you are in the frame and retake.',
+        };
+      }
+      if (providerStatus === 'FACE_NOT_DETECTED') {
+        return {
+          configured: true,
+          provider: 'cashfree_face_liveness',
+          status: 'retry_required',
+          isLive: false,
+          singleFace: false,
+          livenessScore,
+          faceTemplateId: null,
+          isSandbox,
+          message: 'No clear face detected. Retake in good lighting facing the front camera.',
+        };
+      }
+      if (
+        providerStatus === 'REAL_FACE_NOT_DETECTED' ||
+        isLive === false ||
+        (livenessScore !== null && livenessScore < threshold)
+      ) {
+        return {
+          configured: true,
+          provider: 'cashfree_face_liveness',
+          status: 'retry_required',
+          isLive: false,
+          singleFace: true,
+          livenessScore,
+          faceTemplateId: null,
+          isSandbox,
+          message: 'Live selfie could not pass anti-spoofing check (photo/screen replay rejected). Please retake.',
+        };
+      }
+      if (providerStatus === 'SUCCESS' && isLive === true && !isSandbox) {
+        return {
+          configured: true,
+          provider: 'cashfree_face_liveness',
+          status: 'verified',
+          isLive: true,
+          singleFace: true,
+          livenessScore,
+          faceTemplateId: null,
+          isSandbox: false,
+          message: 'Live selfie verified by anti-spoofing provider.',
+        };
+      }
+      return {
+        configured: true,
+        provider: 'cashfree_face_liveness',
+        status: 'manual_review',
+        isLive: isLive === true ? true : null,
+        singleFace: true,
+        livenessScore,
+        faceTemplateId: null,
+        isSandbox,
+        message: isSandbox
+          ? 'Sandbox liveness check completed (not valid for production KYC approval). Queued for review.'
+          : 'Selfie saved for manual liveness review.',
+      };
+    } catch {
+      this.logger.warn('Cashfree face-liveness request failed or timed out.');
+      return {
+        configured: true,
+        provider: 'cashfree_face_liveness',
+        status: 'manual_review',
+        isLive: null,
+        singleFace: null,
+        livenessScore: null,
+        faceTemplateId: null,
+        isSandbox,
+        message: 'Automated liveness check is temporarily unavailable. Queued for manual review.',
+      };
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async verifyLiveSelfieLiveness(imageUrl: string): Promise<SelfieLivenessResult> {
     const baseUrl = this.getServiceUrl();
     if (!baseUrl) {
+      if (this.hasCashfreeConfig()) {
+        return this.verifyWithCashfreeFaceLiveness(imageUrl);
+      }
       return {
         configured: false,
         provider: 'manual_review',

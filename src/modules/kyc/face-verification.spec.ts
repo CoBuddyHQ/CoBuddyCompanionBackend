@@ -142,4 +142,47 @@ describe('FaceVerificationService & 9-photo match', () => {
     ]);
     expect(res.photos[0].status).toBe('manual_review');
   });
+
+  it('uses Cashfree face-liveness with strict sandbox isolation and spoof rejection when FACE_MATCH_SERVICE_URL is unset', async () => {
+    delete process.env.FACE_MATCH_SERVICE_URL;
+    process.env.CASHFREE_SECURE_ID_CLIENT_ID = 'cf_id';
+    process.env.CASHFREE_SECURE_ID_CLIENT_SECRET = 'cf_sec';
+    process.env.CASHFREE_SECURE_ID_BASE_URL = 'https://sandbox.cashfree.com/verification';
+    const face = new FaceVerificationService();
+
+    // First fetch downloads selfie image bytes; second posts to Cashfree face-liveness
+    global.fetch = jest
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        headers: { get: () => 'image/jpeg' },
+        arrayBuffer: async () => new Uint8Array([0xff, 0xd8, 0xff, 0xd9]).buffer,
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ status: 'SUCCESS', liveness: true, liveness_score: 0.96 }),
+      }) as any;
+
+    const sb = await face.verifyLiveSelfieLiveness('https://cdn.test/selfie.jpg');
+    expect(sb.provider).toBe('cashfree_face_liveness');
+    expect(sb.isSandbox).toBe(true);
+    expect(sb.status).toBe('manual_review');
+
+    // Spoof rejection
+    global.fetch = jest
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        headers: { get: () => 'image/jpeg' },
+        arrayBuffer: async () => new Uint8Array([0xff, 0xd8, 0xff, 0xd9]).buffer,
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ status: 'REAL_FACE_NOT_DETECTED', liveness: false, liveness_score: 0.12 }),
+      }) as any;
+
+    const spoof = await face.verifyLiveSelfieLiveness('https://cdn.test/spoof.jpg');
+    expect(spoof.status).toBe('retry_required');
+    expect(spoof.isLive).toBe(false);
+  });
 });
