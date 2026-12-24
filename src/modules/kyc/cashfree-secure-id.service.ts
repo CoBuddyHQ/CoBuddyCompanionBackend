@@ -78,6 +78,27 @@ export interface BankAccountVerifyResult {
   message: string;
 }
 
+export interface UpiVpaVerifyInput {
+  vpa: string;
+  name?: string;
+  merchantUserId?: string;
+  consentAccepted: boolean;
+}
+
+export interface UpiVpaVerifyResult {
+  provider: 'cashfree_secure_id';
+  environment: 'sandbox' | 'production';
+  isSandbox: boolean;
+  valid: boolean;
+  status: string;
+  verificationId: string;
+  referenceId: string | null;
+  nameAtBank: string | null;
+  bankAccountMasked: string | null;
+  ifsc: string | null;
+  message: string;
+}
+
 const DEMO_OTP_TTL_MS = 10 * 60 * 1000;
 const DEMO_ACCEPTED_OTP = '123456';
 
@@ -592,6 +613,92 @@ export class CashfreeSecureIdService {
       city,
       nameMatchScore,
       nameMatchResult,
+      message,
+    };
+  }
+
+  /**
+   * Calls Cashfree Secure ID UPI VPA verification V2 (POST /upi/penny-drop).
+   * - Never logs raw VPA, bank account number, or API secrets.
+   * - Masks any returned bank_account to last 4 digits before returning.
+   * - Strictly marks sandbox results (`isSandbox: true`) so callers never approve live payouts.
+   */
+  async verifyUpiVpa(input: UpiVpaVerifyInput): Promise<UpiVpaVerifyResult> {
+    if (!input?.consentAccepted) {
+      throw new BadRequestException('Explicit consent is required to verify your UPI ID.');
+    }
+    if (!this.hasCashfreeConfig()) {
+      throw new ServiceUnavailableException(
+        'UPI verification provider is not configured. Your UPI ID remains unverified.',
+      );
+    }
+
+    const vpa = String(input.vpa || '').trim().toLowerCase();
+    if (!/^[\w.\-]{2,256}@[a-zA-Z]{2,64}$/.test(vpa)) {
+      throw new BadRequestException('Enter a valid UPI ID (e.g. yourname@okaxis).');
+    }
+
+    const verificationId = `cb_vpa_${crypto.randomBytes(10).toString('hex')}`;
+    const payload: Record<string, unknown> = {
+      verification_id: verificationId,
+      vpa,
+      user_consent: {
+        obtained: true,
+        type: 'EXPLICIT',
+        timestamp: new Date().toISOString(),
+        purpose: 'Verifying UPI VPA ownership for KoBuddy companion payouts',
+      },
+    };
+    const cleanName = typeof input.name === 'string' ? input.name.trim().slice(0, 100) : '';
+    if (cleanName.length > 0) {
+      payload.name = cleanName;
+    }
+    if (input.merchantUserId?.trim()) {
+      payload.merchant_user_id = input.merchantUserId.trim().slice(0, 50);
+    }
+
+    const env = this.getEnvironment();
+    const isSandbox = env === 'sandbox';
+    const data = await this.postJson(
+      '/upi/penny-drop',
+      payload,
+      'UPI verification provider',
+    );
+
+    const status = String(data?.status || 'UNKNOWN').toUpperCase();
+    const valid = status === 'VALID';
+    const referenceId =
+      data?.reference_id != null && String(data.reference_id).trim().length > 0
+        ? String(data.reference_id)
+        : null;
+    const nameAtBank = typeof data?.name_at_bank === 'string' ? data.name_at_bank : null;
+    const rawLinkedAcc = typeof data?.bank_account === 'string' ? data.bank_account.replace(/\s+/g, '') : '';
+    const bankAccountMasked = rawLinkedAcc.length >= 4 ? `••••${rawLinkedAcc.slice(-4)}` : null;
+    const ifsc = typeof data?.ifsc === 'string' && data.ifsc.trim() ? data.ifsc.trim().toUpperCase() : null;
+
+    let message: string;
+    if (valid && isSandbox) {
+      message =
+        'UPI ID validated in Cashfree Sandbox (test only — does not approve live payouts).';
+    } else if (valid) {
+      message = 'UPI ID verified successfully.';
+    } else if (isSandbox) {
+      message = `Cashfree Sandbox returned status ${status}. UPI ID remains unverified.`;
+    } else {
+      message = `UPI ID could not be verified (status: ${status}). Please check your VPA and retry.`;
+    }
+
+    return {
+      provider: 'cashfree_secure_id',
+      environment: env,
+      isSandbox,
+      valid,
+      status,
+      verificationId: String(data?.verification_id || verificationId),
+      referenceId,
+      nameAtBank,
+      bankAccountMasked,
+      ifsc,
       message,
     };
   }

@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException, Logger, ServiceUnavailableException, Optional } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ForbiddenException, Logger, ServiceUnavailableException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { PaymentsService } from '../payments/payments.service';
 import { MasterDataService } from '../master-data/master-data.service';
@@ -161,20 +161,99 @@ export class EarningsService {
     return this.toTransactionResponse(tx);
   }
 
-  // ── POST /companion/earnings/payout/request ───────────────────────────────
-  // Called by PayoutReviewScreen (CPN-106) → handleConfirm() → navigates to PAYOUT_SUCCESS
-  // Frontend passes: { amount } only.
-  // Backend derives maskedBank from companion's KYC-verified bank account.
+  async getPayoutConfig(companionId: string) {
+    const readiness = this.paymentsService.getPayoutReadiness?.() ?? {
+      mode: 'disabled' as const,
+      isTestMode: false,
+      configured: false,
+      bankPayoutsEnabled: false,
+      upiPayoutsEnabled: false,
+      dummyBalanceEnabled: false,
+      reason: 'Payout service unavailable.',
+    };
+    const [kyc, bundle] = await Promise.all([
+      this.prisma.companionKYC?.findUnique?.({
+        where: { companionId },
+        select: {
+          bankVerified: true,
+          maskedBankAccount: true,
+          bankName: true,
+          maskedUpi: true,
+          razorpayFundAccountId: true,
+          declarationConsents: true,
+        },
+      }) ?? Promise.resolve(null),
+      this.masterData?.getBundle?.().catch(() => null) ?? Promise.resolve(null),
+    ]);
+    const consents = (kyc?.declarationConsents as Record<string, any>) || {};
+    const upiMeta = consents.upiVerification as Record<string, any> | undefined;
+    const bankMeta = consents.bankVerification as Record<string, any> | undefined;
+    const razorpayXMeta = consents.razorpayX as Record<string, any> | undefined;
+    const minPayout = Number(
+      bundle?.systemConfig?.commission?.minimumPayoutThreshold ??
+        bundle?.systemConfig?.commission?.minimumWithdrawalAmount ??
+        100,
+    );
+    const dummyBalanceEnabled = Boolean(
+      readiness.dummyBalanceEnabled && process.env.NODE_ENV !== 'production',
+    );
+    return {
+      mode: readiness.mode,
+      isTestMode: readiness.isTestMode,
+      configured: readiness.configured,
+      bankPayoutsEnabled: readiness.bankPayoutsEnabled,
+      upiPayoutsEnabled: readiness.upiPayoutsEnabled,
+      dummyBalanceEnabled,
+      dummyAvailableBalance: dummyBalanceEnabled ? 5000 : 0,
+      bankVerified: Boolean(kyc?.bankVerified),
+      bankSandboxVerified: Boolean(bankMeta?.isSandbox && bankMeta?.accountStatus === 'VALID'),
+      upiVerified: Boolean(upiMeta?.verified === true && upiMeta?.isSandbox === false),
+      upiSandboxVerified: Boolean(upiMeta?.sandboxVerified === true),
+      bankFundAccountLinked: Boolean(kyc?.razorpayFundAccountId),
+      upiFundAccountLinked: Boolean(razorpayXMeta?.vpaFundAccountId),
+      maskedBank: kyc?.maskedBankAccount ?? null,
+      bankName: kyc?.bankName ?? null,
+      maskedUpi: kyc?.maskedUpi ?? null,
+      minimumPayoutAmount: Number.isFinite(minPayout) && minPayout > 0 ? minPayout : 100,
+      testModeLabel: readiness.isTestMode ? 'TEST MODE – NO REAL TRANSFER' : null,
+      reason: readiness.reason,
+    };
+  }
 
-  async requestPayout(companionId: string, amount: number) {
+  // ── POST /companion/earnings/payout/request ───────────────────────────────
+  // Called by PayoutReviewScreen (CPN-106) → handleConfirm() → navigates to PAYOUT_PENDING/SUCCESS
+  // Lifecycle: verified check → balance check → requested → approve → provider payout → webhook → completed/failed.
+
+  async requestPayout(
+    companionId: string,
+    amount: number,
+    options?: { method?: 'bank' | 'upi'; useDemoBalance?: boolean },
+  ) {
     if (!amount || amount <= 0) {
       throw new BadRequestException('Requested payout amount must be greater than zero.');
     }
 
+    const method: 'bank' | 'upi' = options?.method === 'upi' ? 'upi' : 'bank';
+    const readiness = this.paymentsService.getPayoutReadiness?.();
+    const isProduction = process.env.NODE_ENV === 'production';
+    const isTestMode = Boolean(readiness?.isTestMode && !isProduction);
+    const useDummyBalance = Boolean(
+      options?.useDemoBalance && isTestMode && readiness?.dummyBalanceEnabled,
+    );
+
     // Check before clearing earnings, creating a record or reserving funds.
-    if (process.env.NODE_ENV === 'production') {
-      this.paymentsService.requirePayoutProvider();
+    if (isProduction) {
+      this.paymentsService.requirePayoutProvider(method);
+    } else if (method === 'upi' && readiness && !readiness.upiPayoutsEnabled && !useDummyBalance) {
+      throw new ServiceUnavailableException(
+        'UPI payouts are not enabled for this RazorpayX account (set RAZORPAYX_UPI_PAYOUTS_ENABLED=true after eligibility check).',
+      );
+    } else if (readiness?.mode === 'disabled' && process.env.PAYOUT_MODE) {
+      throw new ServiceUnavailableException(
+        readiness.reason || 'Payouts are disabled.',
+      );
     }
+
     const bundle = await this.masterData?.getBundle?.().catch(() => null);
     const minPayout = Number(
       bundle?.systemConfig?.commission?.minimumPayoutThreshold ??
@@ -185,23 +264,33 @@ export class EarningsService {
       throw new BadRequestException(`Minimum payout withdrawal amount is ₹${minPayout}.`);
     }
 
-    // Auto-clear eligible pending earnings before checking balance
-    await this.autoClearEligibleEarnings(companionId);
+    // Auto-clear eligible pending earnings before checking balance (skip for isolated dummy test balance)
+    if (!useDummyBalance) {
+      await this.autoClearEligibleEarnings(companionId);
+    }
 
     return this.prisma.$transaction(async (tx) => {
       // Serialize concurrent payout requests for the same companion to prevent double-spend.
       if (typeof (tx as any).$executeRaw === 'function') {
         await (tx as any).$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`payout:${companionId}`}))`;
       }
-      const eligibleTxs = await tx.earningsTransaction.findMany({
-        where: { companionId, status: { in: ['payout_eligible', 'approved'] } },
-      });
-      const availableBalance = eligibleTxs.reduce((sum, t) => sum + Number(t.amount), 0);
+      if (useDummyBalance) {
+        if (amount > 5000) {
+          throw new BadRequestException(
+            'Requested amount exceeds isolated dummy test balance (₹5,000).',
+          );
+        }
+      } else {
+        const eligibleTxs = await tx.earningsTransaction.findMany({
+          where: { companionId, status: { in: ['payout_eligible', 'approved'] } },
+        });
+        const availableBalance = eligibleTxs.reduce((sum, t) => sum + Number(t.amount), 0);
 
-      if (amount > availableBalance) {
-        throw new BadRequestException(
-          `Requested amount (₹${amount}) exceeds available withdrawal balance (₹${Math.max(0, availableBalance)}).`,
-        );
+        if (amount > availableBalance) {
+          throw new BadRequestException(
+            `Requested amount (₹${amount}) exceeds available withdrawal balance (₹${Math.max(0, availableBalance)}).`,
+          );
+        }
       }
 
       const [companion, kyc] = await Promise.all([
@@ -211,69 +300,80 @@ export class EarningsService {
 
       if (!companion) throw new NotFoundException('Companion not found.');
 
-      const maskedBank = kyc?.maskedBankAccount?.trim() || 'Bank account on file';
+      const consents = (kyc?.declarationConsents as Record<string, any>) || {};
+      const upiMeta = consents.upiVerification as Record<string, any> | undefined;
+      const razorpayXMeta = consents.razorpayX as Record<string, any> | undefined;
+      const fundAccountId =
+        method === 'upi' ? razorpayXMeta?.vpaFundAccountId : kyc?.razorpayFundAccountId;
+      const destinationVerified =
+        method === 'upi'
+          ? Boolean(upiMeta?.verified === true && upiMeta?.isSandbox === false)
+          : Boolean(kyc?.bankVerified);
+
+      const baseMaskedDest =
+        method === 'upi'
+          ? kyc?.maskedUpi?.trim() || 'UPI ID on file'
+          : kyc?.maskedBankAccount?.trim() || 'Bank account on file';
+      const maskedBank = useDummyBalance
+        ? `[TEST MODE · ${method.toUpperCase()}] ${baseMaskedDest}`
+        : isTestMode
+          ? `[TEST · ${method.toUpperCase()}] ${baseMaskedDest}`
+          : baseMaskedDest;
 
       const hasRazorpayX = Boolean(
-        process.env.RAZORPAY_KEY_ID &&
-        process.env.RAZORPAY_KEY_SECRET &&
-        process.env.RAZORPAY_ACCOUNT_NUMBER &&
-        kyc?.razorpayFundAccountId &&
-        kyc?.bankVerified,
+        readiness?.configured && fundAccountId && (destinationVerified || isTestMode),
       );
 
-      const isProduction = process.env.NODE_ENV === 'production';
-      if (isProduction && !hasRazorpayX) {
-        throw new BadRequestException('A verified payout destination is required.');
+      if (isProduction && (!hasRazorpayX || !destinationVerified)) {
+        throw new BadRequestException(
+          `A verified ${method === 'upi' ? 'UPI ID' : 'bank account'} payout destination is required.`,
+        );
       }
-      // In production (or when RazorpayX is configured), payouts enter 'requested' queue until settled by gateway/webhook.
-      // Only mock development environments without a gateway auto-complete payouts unless AUTO_COMPLETE_PAYOUTS=false.
-      const initialStatus =
-        isProduction || hasRazorpayX || process.env.AUTO_COMPLETE_PAYOUTS === 'false'
-          ? 'requested'
-          : 'completed';
-      const utrNumber = initialStatus === 'completed'
-        ? `UTR${Date.now()}${Math.floor(100 + Math.random() * 900)}`
-        : null;
-      const completedAt = initialStatus === 'completed' ? new Date() : null;
 
+      // Queue as 'requested' so withdrawal follows: request → approve → provider payout → webhook verification.
       const payout = await tx.payoutRecord.create({
         data: {
           companionId,
           amount,
           platformFee: 0,
           maskedBank,
-          status: initialStatus as any,
-          utrNumber,
+          status: 'requested' as any,
+          utrNumber: null,
           requestedAt: new Date(),
-          completedAt,
+          completedAt: null,
         },
       });
 
-      await tx.earningsTransaction.create({
-        data: {
-          companionId,
-          payoutId: payout.id,
-          type: 'payout_transfer',
-          // Reserve funds immediately from availableBalance so concurrent/subsequent requests cannot double-spend.
-          status: 'approved',
-          amount: -amount,
-          description: `Payout withdrawal to bank account ${maskedBank}`,
-          payoutEligibleAt: new Date(),
-        },
-      });
+      if (!useDummyBalance) {
+        await tx.earningsTransaction.create({
+          data: {
+            companionId,
+            payoutId: payout.id,
+            type: 'payout_transfer',
+            // Reserve funds immediately from availableBalance so concurrent/subsequent requests cannot double-spend.
+            status: 'approved',
+            amount: -amount,
+            description: `${isTestMode ? '[TEST MODE] ' : ''}Payout withdrawal (${method.toUpperCase()}) to ${baseMaskedDest}`,
+            payoutEligibleAt: new Date(),
+          },
+        });
+      }
 
-      return { payout, kyc, hasRazorpayX };
-    }).then(async ({ payout, kyc, hasRazorpayX }) => {
-      if (hasRazorpayX && kyc?.razorpayFundAccountId) {
+      return { payout, kyc, hasRazorpayX, fundAccountId, useDummyBalance, isTestMode, method };
+    }).then(async ({ payout, kyc, hasRazorpayX, fundAccountId, useDummyBalance, isTestMode, method }) => {
+      // Do not auto-dispatch live payouts without explicit approve step when PAYOUT_MODE=test dummy demo is used.
+      if (!useDummyBalance && !isTestMode && hasRazorpayX && fundAccountId) {
         try {
           await this.paymentsService.initiateCompanionPayout({
             companionId,
             amountINR: amount,
-            bankName: kyc.bankName || 'Bank Account',
+            bankName: kyc?.bankName || 'Bank Account',
             accountNumber: '',
-            ifscCode: kyc.bankIfsc || '',
-            accountName: kyc.bankHolderName || 'Companion',
+            ifscCode: kyc?.bankIfsc || '',
+            accountName: kyc?.bankHolderName || 'Companion',
             payoutRecordId: payout.id,
+            method,
+            fundAccountId,
           });
         } catch (err: any) {
           this.logger.warn(`Gateway payout dispatch deferred for ${payout.id}: ${err?.message || err}`);
@@ -282,10 +382,76 @@ export class EarningsService {
 
       const fresh = await this.prisma.payoutRecord.findUnique({ where: { id: payout.id } });
       this.logger.log(
-        `Payout request of ₹${amount} recorded for companion ${companionId} (status: ${(fresh || payout).status}, UTR: ${(fresh || payout).utrNumber || 'PENDING_TRANSFER'})`,
+        `Payout request of ₹${amount} (${method}, test=${isTestMode}, dummy=${useDummyBalance}) recorded for companion ${companionId} (status: ${(fresh || payout).status})`,
       );
-      return this.toPayoutResponse(fresh || payout);
+      return {
+        ...this.toPayoutResponse(fresh || payout),
+        method,
+        isTestMode,
+        dummyBalanceUsed: useDummyBalance,
+        testModeLabel: isTestMode ? 'TEST MODE – NO REAL TRANSFER' : null,
+      };
     });
+  }
+
+  /**
+   * Local/test approval step for the requested demo lifecycle:
+   * requested → approve → RazorpayX Test Mode payout (if configured) → processing (webhook verifies final status).
+   * Strictly forbidden in production or when PAYOUT_MODE !== 'test'.
+   */
+  async approveTestPayout(companionId: string, payoutId: string) {
+    const readiness = this.paymentsService.getPayoutReadiness?.();
+    if (process.env.NODE_ENV === 'production' || !readiness?.isTestMode) {
+      throw new ForbiddenException(
+        'Test payout approval is strictly disabled outside PAYOUT_MODE=test non-production environments.',
+      );
+    }
+
+    const payout = await this.prisma.payoutRecord.findFirst({
+      where: { id: payoutId, companionId },
+    });
+    if (!payout) throw new NotFoundException('Payout not found.');
+    if (payout.status !== 'requested') {
+      throw new BadRequestException(`Payout cannot be approved from status '${payout.status}'.`);
+    }
+
+    const isUpi = /\[TEST(?: MODE)? · UPI\]/i.test(payout.maskedBank || '');
+    const method: 'bank' | 'upi' = isUpi ? 'upi' : 'bank';
+
+    const kyc = await this.prisma.companionKYC.findUnique({ where: { companionId } });
+    const consents = (kyc?.declarationConsents as Record<string, any>) || {};
+    const fundAccountId =
+      method === 'upi' ? consents.razorpayX?.vpaFundAccountId : kyc?.razorpayFundAccountId;
+
+    if (readiness.configured && fundAccountId && (method === 'bank' || readiness.upiPayoutsEnabled)) {
+      await this.paymentsService.initiateCompanionPayout({
+        companionId,
+        amountINR: Number(payout.amount),
+        bankName: kyc?.bankName || 'Bank Account',
+        accountNumber: '',
+        ifscCode: kyc?.bankIfsc || '',
+        accountName: kyc?.bankHolderName || 'Companion',
+        payoutRecordId: payout.id,
+        method,
+        fundAccountId,
+      });
+    } else {
+      await this.prisma.payoutRecord.update({
+        where: { id: payout.id },
+        data: { status: 'processing' as any },
+      });
+    }
+
+    const updated = await this.prisma.payoutRecord.findUnique({ where: { id: payout.id } });
+    return {
+      ...this.toPayoutResponse(updated || payout),
+      isTestMode: true,
+      method,
+      awaitingWebhook: true,
+      message: readiness.configured && fundAccountId
+        ? 'Test payout submitted to RazorpayX Test Mode; awaiting webhook confirmation.'
+        : 'Test payout approved and moved to processing (configure RAZORPAYX_* Test Mode credentials + fund account for live RazorpayX API dispatch).',
+    };
   }
 
   // ── GET /companion/earnings/payout/history ────────────────────────────────

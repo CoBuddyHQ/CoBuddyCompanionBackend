@@ -288,6 +288,24 @@ export class SaveUpiDto {
   isPrimary?: boolean;
 }
 
+export class VerifyUpiDto {
+  @ApiProperty({ example: 'success@upi', description: 'Transient UPI VPA verified via Cashfree Secure ID; never stored raw in DB or logs.' })
+  @IsString()
+  upiId: string;
+
+  @ApiPropertyOptional({ example: 'John Doe' })
+  @IsOptional() @IsString()
+  name?: string;
+
+  @ApiPropertyOptional({ example: 'My Primary UPI' })
+  @IsOptional() @IsString()
+  payoutLabel?: string;
+
+  @ApiProperty({ example: true })
+  @IsBoolean()
+  consentAccepted: boolean;
+}
+
 export type SupportedGovtIdType = 'AADHAAR' | 'PAN' | 'DRIVING_LICENCE';
 
 export class InitiateGovtIdDto {

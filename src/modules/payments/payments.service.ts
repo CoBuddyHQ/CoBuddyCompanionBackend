@@ -44,7 +44,11 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { createHmac, timingSafeEqual } from 'crypto';
 import axios from 'axios';
-import { paymentProviderConfigured } from '../../config/payments';
+import {
+  getRazorpayXPayoutConfig,
+  paymentProviderConfigured,
+  type RazorpayXPayoutConfig,
+} from '../../config/payments';
 import { PrismaService } from '../../prisma/prisma.service';
 
 function safeCompare(a: string, b: string): boolean {
@@ -78,11 +82,44 @@ export class PaymentsService {
     }
   }
 
-  requirePayoutProvider() {
-    this.requirePaymentSecrets();
-    if (!this.config.get<string>('RAZORPAY_ACCOUNT_NUMBER')?.trim()) {
-      throw new ServiceUnavailableException('Payout provider is not configured.');
+  private getPayoutConfig(): RazorpayXPayoutConfig {
+    return getRazorpayXPayoutConfig((key) => this.config.get<string>(key));
+  }
+
+  private getRazorpayXAuthHeader(payoutCfg: RazorpayXPayoutConfig) {
+    const cred = Buffer.from(`${payoutCfg.keyId}:${payoutCfg.keySecret}`).toString('base64');
+    return { Authorization: `Basic ${cred}` };
+  }
+
+  getPayoutReadiness() {
+    const cfg = this.getPayoutConfig();
+    return {
+      mode: cfg.mode,
+      isTestMode: cfg.mode === 'test',
+      configured: cfg.configured,
+      bankPayoutsEnabled: cfg.configured,
+      upiPayoutsEnabled: cfg.configured && cfg.upiEnabled,
+      dummyBalanceEnabled: cfg.dummyBalanceEnabled,
+      reason: cfg.reason ?? null,
+    };
+  }
+
+  requirePayoutProvider(method: 'bank' | 'upi' = 'bank'): RazorpayXPayoutConfig {
+    const cfg = this.getPayoutConfig();
+    if (!cfg.explicitModeConfigured) {
+      this.requirePaymentSecrets();
+      if (!cfg.accountNumber) {
+        throw new ServiceUnavailableException('Payout provider is not configured.');
+      }
+    } else if (!cfg.configured) {
+      throw new ServiceUnavailableException(cfg.reason || 'Payout provider is not configured.');
     }
+    if (method === 'upi' && !cfg.upiEnabled) {
+      throw new ServiceUnavailableException(
+        'UPI payouts are not enabled for this RazorpayX account (set RAZORPAYX_UPI_PAYOUTS_ENABLED=true after eligibility check).',
+      );
+    }
+    return cfg;
   }
 
   constructor(
@@ -228,19 +265,53 @@ export class PaymentsService {
   // ─────────────────────────────────────────────────────────────────────────
 
   async handleWebhook(rawBody: Buffer, signature: string) {
-    this.requirePaymentSecrets();
-    // Verify webhook signature
-    const expected = createHmac('sha256', this.webhookSecret)
-      .update(rawBody)
-      .digest('hex');
-
-    if (!safeCompare(expected, signature)) {
+    const payoutCfg = this.getPayoutConfig();
+    if (!payoutCfg.explicitModeConfigured) {
+      this.requirePaymentSecrets();
+    }
+    const candidateSecrets = Array.from(
+      new Set(
+        [
+          paymentProviderConfigured(this.keyId, this.keySecret, this.webhookSecret)
+            ? this.webhookSecret
+            : '',
+          payoutCfg.configured ? payoutCfg.webhookSecret : '',
+        ].filter((s) => Boolean(s && s.trim())),
+      ),
+    );
+    if (candidateSecrets.length === 0) {
+      throw new ServiceUnavailableException('Payment provider is not configured.');
+    }
+    const matchedSecret = candidateSecrets.find((secret) => {
+      const expected = createHmac('sha256', secret).update(rawBody).digest('hex');
+      return safeCompare(expected, signature);
+    });
+    if (!matchedSecret) {
       this.logger.warn('Webhook signature invalid — rejecting');
       throw new BadRequestException('Invalid webhook signature');
     }
 
     const event = JSON.parse(rawBody.toString());
     this.logger.log(`Razorpay webhook: ${event.event}`);
+    const isPayoutEvent = String(event.event || '').startsWith('payout.');
+    if (isPayoutEvent && payoutCfg.explicitModeConfigured && payoutCfg.webhookSecret) {
+      const expectedPayoutSig = createHmac('sha256', payoutCfg.webhookSecret)
+        .update(rawBody)
+        .digest('hex');
+      if (!safeCompare(expectedPayoutSig, signature)) {
+        this.logger.warn('Payout webhook did not match RAZORPAYX_WEBHOOK_SECRET — rejecting');
+        throw new BadRequestException('Invalid payout webhook signature');
+      }
+    } else if (!isPayoutEvent) {
+      this.requirePaymentSecrets();
+      const expectedPgSig = createHmac('sha256', this.webhookSecret)
+        .update(rawBody)
+        .digest('hex');
+      if (!safeCompare(expectedPgSig, signature)) {
+        this.logger.warn('Payment webhook did not match RAZORPAY_WEBHOOK_SECRET — rejecting');
+        throw new BadRequestException('Invalid webhook signature');
+      }
+    }
 
     switch (event.event) {
 
@@ -279,6 +350,17 @@ export class PaymentsService {
           });
           this.logger.warn(`Payment failed for booking ${order.requestId}`);
         }
+        break;
+      }
+
+      // Payout queued/pending — reflect processing state
+      case 'payout.queued':
+      case 'payout.pending': {
+        const payout = event.payload.payout.entity;
+        await this.prisma.payoutRecord.updateMany({
+          where: { razorpayPayoutId: payout.id, status: { in: ['requested', 'processing'] } },
+          data: { status: 'processing' },
+        });
         break;
       }
 
@@ -381,6 +463,54 @@ export class PaymentsService {
   //    Creates Fund Account (if new) + fires payout to companion's bank
   // ─────────────────────────────────────────────────────────────────────────
 
+  async registerUpiFundAccount(params: {
+    companionId: string;
+    accountName: string;
+    vpa: string;
+  }): Promise<string> {
+    const payoutCfg = this.requirePayoutProvider('upi');
+    const authHeaders = { ...this.getRazorpayXAuthHeader(payoutCfg), 'Content-Type': 'application/json' };
+    const { data: contact } = await axios.post(
+      `${RAZORPAY_BASE}/contacts`,
+      {
+        name: params.accountName,
+        type: 'vendor',
+        reference_id: `${params.companionId}_upi`,
+      },
+      { headers: authHeaders },
+    );
+    const { data: fundAccount } = await axios.post(
+      `${RAZORPAY_BASE}/fund_accounts`,
+      {
+        contact_id: contact.id,
+        account_type: 'vpa',
+        vpa: { address: params.vpa.trim().toLowerCase() },
+      },
+      { headers: authHeaders },
+    );
+    const existing = await this.prisma.companionKYC.findUnique({
+      where: { companionId: params.companionId },
+      select: { declarationConsents: true },
+    });
+    const consents = (existing?.declarationConsents as Record<string, any>) || {};
+    await this.prisma.companionKYC.update({
+      where: { companionId: params.companionId },
+      data: {
+        declarationConsents: {
+          ...consents,
+          razorpayX: {
+            ...(consents.razorpayX || {}),
+            vpaFundAccountId: fundAccount.id,
+            vpaMode: payoutCfg.mode,
+            vpaUpdatedAt: new Date().toISOString(),
+          },
+        },
+      },
+    });
+    this.logger.log(`UPI fund account registered (${payoutCfg.mode}) for companion ${params.companionId}`);
+    return fundAccount.id;
+  }
+
   async initiateCompanionPayout(params: {
     companionId:    string;
     amountINR:      number;
@@ -389,37 +519,63 @@ export class PaymentsService {
     ifscCode:       string;
     accountName:    string;
     payoutRecordId: string;
+    method?:        'bank' | 'upi';
+    fundAccountId?: string;
+    vpa?:           string;   // NEVER log this
   }): Promise<{
     razorpayPayoutId: string;
     status: string;
     utr:    string | null;
+    mode:   string;
+    isTestMode: boolean;
   }> {
-    this.requirePayoutProvider();
+    const method: 'bank' | 'upi' = params.method === 'upi' ? 'upi' : 'bank';
+    const payoutCfg = this.requirePayoutProvider(method);
+    const authHeaders = { ...this.getRazorpayXAuthHeader(payoutCfg), 'Content-Type': 'application/json' };
     try {
-      // Step 1: Create / retrieve Fund Account for this companion
-      const fundAccountId = await this.getOrCreateFundAccount(params);
+      // Step 1: Resolve/create Fund Account (bank_account or vpa)
+      const fundAccountId = params.fundAccountId
+        ? params.fundAccountId
+        : method === 'upi'
+          ? await this.registerUpiFundAccount({
+              companionId: params.companionId,
+              accountName: params.accountName,
+              vpa: params.vpa || '',
+            })
+          : await this.getOrCreateFundAccount(params, payoutCfg);
 
-      // Step 2: Fire Payout
+      const transferMode = method === 'upi' ? 'UPI' : params.amountINR > 500000 ? 'NEFT' : 'IMPS';
+      const isTestMode = payoutCfg.mode === 'test';
+
+      // Step 2: Fire Payout with idempotency header
       const { data } = await axios.post(
         `${RAZORPAY_BASE}/payouts`,
         {
-          account_number: this.config.get('RAZORPAY_ACCOUNT_NUMBER'), // Your RazorpayX account
+          account_number: payoutCfg.accountNumber, // Your RazorpayX source/virtual account
           fund_account_id: fundAccountId,
-          amount:          Math.round(params.amountINR * 100), // paise
-          currency:        'INR',
-          mode:            'IMPS',    // IMPS for ₹100-₹5L, NEFT for larger
-          purpose:         'payout',
+          amount: Math.round(params.amountINR * 100), // paise
+          currency: 'INR',
+          mode: transferMode,
+          purpose: 'payout',
           queue_if_low_balance: true,
           notes: {
-            companionId:    params.companionId,
+            companionId: params.companionId,
             payoutRecordId: params.payoutRecordId,
+            method,
+            paymentMode: isTestMode ? 'TEST' : 'LIVE',
+            isTestMode: isTestMode ? 'true' : 'false',
           },
           reference_id: params.payoutRecordId,
         },
-        { headers: { ...this.razorpayAuth, 'Content-Type': 'application/json' } },
+        {
+          headers: {
+            ...authHeaders,
+            'X-Payout-Idempotency': params.payoutRecordId,
+          },
+        },
       );
 
-      this.logger.log('Payout initiated with the configured payment provider.');
+      this.logger.log(`Payout initiated (${payoutCfg.mode}, ${transferMode}) with RazorpayX.`);
 
       // Map RazorpayX payout lifecycle statuses into Prisma PayoutStatus enum safely.
       const rawStatus = String(data.status || '').toLowerCase();
@@ -438,9 +594,11 @@ export class PaymentsService {
         razorpayPayoutId: data.id,
         status:           mappedStatus,
         utr:              data.utr ?? null,
+        mode:             transferMode,
+        isTestMode,
       };
     } catch {
-      this.logger.error('Razorpay payout request failed.');
+      this.logger.error('RazorpayX payout request failed.');
       // Mark payout record as failed
       await this.prisma.payoutRecord.update({
         where: { id: params.payoutRecordId },
@@ -454,12 +612,17 @@ export class PaymentsService {
   // Private: Get or create Razorpay Fund Account for companion
   // ─────────────────────────────────────────────────────────────────────────
 
-  private async getOrCreateFundAccount(params: {
-    companionId:   string;
-    accountNumber: string;
-    ifscCode:      string;
-    accountName:   string;
-  }): Promise<string> {
+  private async getOrCreateFundAccount(
+    params: {
+      companionId:   string;
+      accountNumber: string;
+      ifscCode:      string;
+      accountName:   string;
+    },
+    payoutCfg?: RazorpayXPayoutConfig,
+  ): Promise<string> {
+    const cfg = payoutCfg || this.requirePayoutProvider('bank');
+    const authHeaders = { ...this.getRazorpayXAuthHeader(cfg), 'Content-Type': 'application/json' };
     // Check if companion already has a fund account ID stored
     const kyc = await this.prisma.companionKYC.findUnique({
       where:  { companionId: params.companionId },
@@ -477,7 +640,7 @@ export class PaymentsService {
         type:         'vendor',
         reference_id: params.companionId,
       },
-      { headers: { ...this.razorpayAuth, 'Content-Type': 'application/json' } },
+      { headers: authHeaders },
     );
 
     // Step B: Create Fund Account linked to contact
@@ -492,7 +655,7 @@ export class PaymentsService {
           account_number: params.accountNumber,
         },
       },
-      { headers: { ...this.razorpayAuth, 'Content-Type': 'application/json' } },
+      { headers: authHeaders },
     );
 
     // Store fund account ID in KYC record so we don't recreate it
@@ -501,7 +664,7 @@ export class PaymentsService {
       data:  { razorpayFundAccountId: fundAccount.id },
     });
 
-    this.logger.log(`Fund account created: ${fundAccount.id} for companion ${params.companionId}`);
+    this.logger.log(`Fund account created (${cfg.mode}) for companion ${params.companionId}`);
     return fundAccount.id;
   }
 

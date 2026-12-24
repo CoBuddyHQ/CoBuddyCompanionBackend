@@ -6,8 +6,8 @@ import { EarningsService } from './earnings.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CurrentCompanion } from '../../common/decorators/current-companion.decorator';
 import { JwtPayload } from '../auth/strategies/jwt.strategy';
-import { IsNumber, IsString, Min } from 'class-validator';
-import { ApiProperty } from '@nestjs/swagger';
+import { IsNumber, IsOptional, IsIn, IsBoolean, Min } from 'class-validator';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 
 class PayoutRequestDto {
@@ -15,13 +15,22 @@ class PayoutRequestDto {
    * Amount to withdraw — set by companion in PayoutRequestScreen.
    * Percentage shortcuts: 25% / 50% / 75% / MAX of availableBalance.
    * Min: ₹100 (MIN_PAYOUT constant on frontend).
-   * Frontend sends only the amount; bankMasked is derived server-side from
-   * the companion's KYC-verified bank account in the DB.
+   * Frontend sends only amount (+ optional method); masked bank/UPI is derived server-side.
    */
   @ApiProperty({ example: 3375, description: 'Amount in INR (min ₹100)' })
   @IsNumber() @Min(100)
   @Type(() => Number)
   amount: number;
+
+  @ApiPropertyOptional({ enum: ['bank', 'upi'], default: 'bank' })
+  @IsOptional()
+  @IsIn(['bank', 'upi'])
+  method?: 'bank' | 'upi';
+
+  @ApiPropertyOptional({ description: 'Use isolated dummy balance (only honored when PAYOUT_MODE=test outside production).' })
+  @IsOptional()
+  @IsBoolean()
+  useDemoBalance?: boolean;
 }
 
 @ApiTags('Earnings')
@@ -66,6 +75,13 @@ export class EarningsController {
     return this.earningsService.getTransaction(c.sub, id);
   }
 
+  /** GET /companion/earnings/payout/config — Payout readiness & method eligibility */
+  @Get('payout/config')
+  @ApiOperation({ summary: 'Get RazorpayX payout readiness (bank/UPI eligibility, test mode, dummy balance)' })
+  getPayoutConfig(@CurrentCompanion() c: JwtPayload) {
+    return this.earningsService.getPayoutConfig(c.sub);
+  }
+
   /** GET /companion/earnings/payout/history — Endpoints.EARNINGS.PAYOUT_HISTORY */
   @Get('payout/history')
   @ApiOperation({ summary: 'Get payout history — returns PayoutRecord[]' })
@@ -79,11 +95,21 @@ export class EarningsController {
   @ApiOperation({
     summary: 'Request payout — PayoutReviewScreen (CPN-106) calls this after Confirm button',
     description:
-      'Frontend sends only `amount`. Backend derives masked bank from companion KYC record. ' +
-      'Returns { payoutId, status, amount, platformFee, maskedBank, estimatedArrival }',
+      'Frontend sends `amount` and optional `method` (`bank` | `upi`). Backend derives masked destination from KYC record.',
   })
   requestPayout(@CurrentCompanion() c: JwtPayload, @Body() dto: PayoutRequestDto) {
-    return this.earningsService.requestPayout(c.sub, dto.amount);
+    return this.earningsService.requestPayout(c.sub, dto.amount, {
+      method: dto.method,
+      useDemoBalance: dto.useDemoBalance,
+    });
+  }
+
+  /** POST /companion/earnings/payout/:payoutId/approve-test — Local/test approval step (disabled in live/prod) */
+  @Post('payout/:payoutId/approve-test')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Approve a requested test-mode payout (strictly forbidden in production/live mode)' })
+  approveTestPayout(@CurrentCompanion() c: JwtPayload, @Param('payoutId') payoutId: string) {
+    return this.earningsService.approveTestPayout(c.sub, payoutId);
   }
 
   /** GET /companion/earnings/weekly — Endpoints.EARNINGS.WEEKLY */

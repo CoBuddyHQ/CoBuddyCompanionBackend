@@ -7,7 +7,7 @@ import { FaceVerificationService } from './face-verification.service';
 import { CashfreeSecureIdService } from './cashfree-secure-id.service';
 import { InternalBridgeService } from '../internal/internal-bridge.service';
 import { MasterDataService } from '../master-data/master-data.service';
-import { BasicDetailsDto, SaveDeclarationDto, SubmitGovernmentIdDto, UpdateGovernmentIdTypeDto, SubmitSelfieDto, SaveAddressDto, SavePanDto, SaveBankDto, VerifyBankDto, SaveUpiDto, InitiateGovtIdDto, VerifyGovtIdOtpDto, StartDigiLockerDto, SupportedGovtIdType } from './dto/kyc.dto';
+import { BasicDetailsDto, SaveDeclarationDto, SubmitGovernmentIdDto, UpdateGovernmentIdTypeDto, SubmitSelfieDto, SaveAddressDto, SavePanDto, SaveBankDto, VerifyBankDto, SaveUpiDto, VerifyUpiDto, InitiateGovtIdDto, VerifyGovtIdOtpDto, StartDigiLockerDto, SupportedGovtIdType } from './dto/kyc.dto';
 import {
   calculateExactAge,
   isValidBankAccount,
@@ -1037,6 +1037,108 @@ export class KycService {
       },
     });
     return { success: true, onboardingStatus: await this.progressEngine.getOnboardingStatus(companionId), message: 'UPI details saved.' };
+  }
+
+  // ─── POST /companion/kyc/upi/verify ──────────────────────────────────────────
+  // Cashfree Secure ID VPA verification V2 — raw VPA never persisted or logged.
+  async verifyUpi(companionId: string, dto: VerifyUpiDto) {
+    if (!dto?.consentAccepted) {
+      throw new BadRequestException('Explicit consent is required to verify your UPI ID.');
+    }
+    const cleanedUpi = String(dto?.upiId || '').trim().toLowerCase();
+    if (!isValidUpiId(cleanedUpi)) {
+      throw new BadRequestException('Enter a valid UPI ID (e.g. yourname@okaxis).');
+    }
+
+    if (!this.cashfreeSecureId?.hasCashfreeConfig()) {
+      throw new ServiceUnavailableException(
+        'UPI verification provider is not configured. Your UPI ID remains unverified.',
+      );
+    }
+
+    const [existingKyc, companion] = await Promise.all([
+      this.prisma.companionKYC.findUnique?.({
+        where: { companionId },
+        select: {
+          bankHolderName: true,
+          maskedUpi: true,
+          declarationConsents: true,
+        },
+      }),
+      this.prisma.companion?.findUnique?.({
+        where: { id: companionId },
+        select: { displayName: true },
+      }),
+    ]);
+
+    const result = await this.cashfreeSecureId.verifyUpiVpa({
+      vpa: cleanedUpi,
+      name: dto.name?.trim() || existingKyc?.bankHolderName || companion?.displayName || undefined,
+      merchantUserId: companionId,
+      consentAccepted: true,
+    });
+
+    const [user, handle] = cleanedUpi.split('@');
+    const maskedUpi =
+      user.length <= 2
+        ? `${user.slice(0, 1)}••@${handle}`
+        : `${user.slice(0, 2)}••••@${handle}`;
+
+    const consents = (existingKyc?.declarationConsents as Record<string, any>) || {};
+    const prevUpiMeta = consents.upiVerification as Record<string, any> | undefined;
+    // Strict sandbox isolation: sandbox validation NEVER promotes live upiVerified = true.
+    const shouldPromoteLiveVerified = !result.isSandbox && result.valid;
+    const persistedUpiVerified = shouldPromoteLiveVerified
+      ? true
+      : Boolean(prevUpiMeta?.verified === true && prevUpiMeta?.isSandbox === false);
+
+    const upiMeta = {
+      provider: result.provider,
+      environment: result.environment,
+      isSandbox: result.isSandbox,
+      verified: persistedUpiVerified,
+      sandboxVerified: result.isSandbox && result.valid,
+      status: result.status,
+      verificationId: result.verificationId,
+      referenceId: result.referenceId,
+      nameAtBank: result.nameAtBank,
+      bankAccountMasked: result.bankAccountMasked,
+      ifsc: result.ifsc,
+      checkedAt: new Date().toISOString(),
+    };
+
+    await this.prisma.companionKYC.upsert?.({
+      where: { companionId },
+      update: {
+        maskedUpi,
+        upiPayoutLabel: dto.payoutLabel?.trim() || undefined,
+        declarationConsents: { ...consents, upiVerification: upiMeta },
+      },
+      create: {
+        companionId,
+        maskedUpi,
+        upiPayoutLabel: dto.payoutLabel?.trim() || undefined,
+        declarationConsents: { upiVerification: upiMeta },
+      },
+    });
+
+    const onboardingStatus = await this.progressEngine.getOnboardingStatus(companionId);
+    return {
+      success: result.valid,
+      provider: result.provider,
+      environment: result.environment,
+      isSandbox: result.isSandbox,
+      upiVerified: persistedUpiVerified,
+      sandboxVerified: result.isSandbox && result.valid,
+      maskedUpi,
+      status: result.status,
+      referenceId: result.referenceId,
+      nameAtBank: result.nameAtBank,
+      bankAccountMasked: result.bankAccountMasked,
+      ifsc: result.ifsc,
+      onboardingStatus,
+      message: result.message,
+    };
   }
 
   // ─── POST /companion/kyc/pan ─────────────────────────────────────────────────

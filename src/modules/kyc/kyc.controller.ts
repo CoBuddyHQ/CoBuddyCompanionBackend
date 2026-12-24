@@ -4,7 +4,7 @@ import { KycService } from './kyc.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CurrentCompanion } from '../../common/decorators/current-companion.decorator';
 import { JwtPayload } from '../auth/strategies/jwt.strategy';
-import { BasicDetailsDto, SaveDeclarationDto, SubmitGovernmentIdDto, UpdateGovernmentIdTypeDto, SubmitSelfieDto, SaveAddressDto, SavePanDto, SaveBankDto, VerifyBankDto, SaveUpiDto, InitiateGovtIdDto, VerifyGovtIdOtpDto, StartDigiLockerDto } from './dto/kyc.dto';
+import { BasicDetailsDto, SaveDeclarationDto, SubmitGovernmentIdDto, UpdateGovernmentIdTypeDto, SubmitSelfieDto, SaveAddressDto, SavePanDto, SaveBankDto, VerifyBankDto, SaveUpiDto, VerifyUpiDto, InitiateGovtIdDto, VerifyGovtIdOtpDto, StartDigiLockerDto } from './dto/kyc.dto';
 
 @ApiTags('KYC')
 @ApiBearerAuth('companion-jwt')
@@ -142,6 +142,14 @@ export class KycController {
   @ApiOperation({ summary: 'Save UPI ID (masked) — UPIDetailsScreen' })
   saveUpi(@CurrentCompanion() c: JwtPayload, @Body() dto: SaveUpiDto) {
     return this.kycService.saveUpi(c.sub, dto);
+  }
+
+  /** POST /companion/kyc/upi/verify — Cashfree Secure ID VPA verification */
+  @Post('companion/kyc/upi/verify')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Verify UPI ID via Cashfree Secure ID (raw VPA never stored or logged)' })
+  verifyUpi(@CurrentCompanion() c: JwtPayload, @Body() dto: VerifyUpiDto) {
+    return this.kycService.verifyUpi(c.sub, dto);
   }
 
   /** POST /companion/kyc/emergency-contact — Endpoints.KYC.SAVE_EMERGENCY */
