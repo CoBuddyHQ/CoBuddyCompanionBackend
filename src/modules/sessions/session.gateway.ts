@@ -146,16 +146,37 @@ export class SessionGateway
     return { success: true, message };
   }
 
+  private readonly lastLocationEmitMs = new Map<string, number>();
+  private readonly lastLocationPingTs = new Map<string, number>();
+  private readonly locationThrottleMs = 2_000;
+
   @SubscribeMessage('update_location')
   async handleLocationUpdate(
     @ConnectedSocket() client: Socket,
     @MessageBody()
-    payload: { sessionId: string; lat: number; lng: number; heading?: number },
+    payload: {
+      sessionId: string;
+      lat: number;
+      lng: number;
+      heading?: number;
+      accuracy?: number;
+      timestamp?: string;
+      consentGranted?: boolean;
+    },
   ) {
     const companion = await this.assertSessionMember(
       client,
       payload?.sessionId,
     );
+    if (payload.consentGranted === false) {
+      this.lastLocationEmitMs.delete(payload.sessionId);
+      this.lastLocationPingTs.delete(payload.sessionId);
+      client.to(`session_${payload.sessionId}`).emit('companion_location_stopped', {
+        sessionId: payload.sessionId,
+        reason: 'consent_revoked',
+      });
+      return { success: true, stopped: true };
+    }
     if (
       !Number.isFinite(payload.lat) ||
       payload.lat < -90 ||
@@ -166,20 +187,66 @@ export class SessionGateway
       (payload.heading !== undefined &&
         (!Number.isFinite(payload.heading) ||
           payload.heading < 0 ||
-          payload.heading >= 360))
+          payload.heading >= 360)) ||
+      (payload.accuracy !== undefined &&
+        (!Number.isFinite(payload.accuracy) ||
+          payload.accuracy < 0 ||
+          payload.accuracy > 5000))
     )
       throw new WsException('Invalid location update');
-    const room = `session_${payload.sessionId}`;
 
+    const nowMs = Date.now();
+    const lastEmit = this.lastLocationEmitMs.get(payload.sessionId) ?? 0;
+    if (nowMs - lastEmit < this.locationThrottleMs) {
+      return { success: true, throttled: true };
+    }
+    const pingDate = payload.timestamp ? new Date(payload.timestamp) : new Date(nowMs);
+    if (!Number.isFinite(pingDate.getTime())) {
+      throw new WsException('Invalid location timestamp');
+    }
+    const prevPing = this.lastLocationPingTs.get(payload.sessionId) ?? 0;
+    if (pingDate.getTime() <= prevPing) {
+      return { success: true, accepted: false, reason: 'stale_or_out_of_order_ping' };
+    }
+    this.lastLocationEmitMs.set(payload.sessionId, nowMs);
+    this.lastLocationPingTs.set(payload.sessionId, pingDate.getTime());
+
+    const room = `session_${payload.sessionId}`;
     const locationUpdate = {
       companionId: companion.sub,
       lat: payload.lat,
       lng: payload.lng,
       heading: payload.heading,
-      timestamp: new Date().toISOString(),
+      accuracy: payload.accuracy ?? null,
+      timestamp: pingDate.toISOString(),
     };
 
     client.to(room).emit('companion_location_updated', locationUpdate);
+
+    // Best-effort S2S relay to Customer booking-scoped room (zero Google API calls on GPS ticks)
+    const customerApiUrl = (process.env.CUSTOMER_API_URL || '').replace(/\/+$/, '');
+    const internalKey = process.env.INTERNAL_SERVICE_SECRET;
+    if (customerApiUrl && internalKey) {
+      const sessionRow = await this.prisma.session.findUnique?.({
+        where: { id: payload.sessionId },
+        select: { requestId: true },
+      });
+      const bookingId = sessionRow?.requestId || payload.sessionId;
+      void fetch(`${customerApiUrl}/api/v1/internal/chat/location-relay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-internal-service-key': internalKey },
+        body: JSON.stringify({
+          bookingId,
+          userType: 'COMPANION',
+          latitude: payload.lat,
+          longitude: payload.lng,
+          accuracy: payload.accuracy ?? null,
+          heading: payload.heading ?? null,
+          timestamp: pingDate.toISOString(),
+        }),
+        signal: AbortSignal.timeout(4000),
+      }).catch(() => {});
+    }
     return { success: true };
   }
 

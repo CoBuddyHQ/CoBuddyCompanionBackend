@@ -520,7 +520,10 @@ model Session {
   // Timing
   scheduledStart           DateTime
   scheduledEnd             DateTime
+  endsAt                   DateTime?
   durationMinutes          Int
+  extensionMinutes         Int           @default(0)
+  version                  Int           @default(0)
   language                 String        @default("Hindi")
   // Earnings
   baseEarning              Decimal       @default(0) @db.Decimal(10, 2)
@@ -545,11 +548,42 @@ model Session {
   createdAt                DateTime      @default(now())
   updatedAt                DateTime      @updatedAt
 
-  companion    Companion             @relation(fields: [companionId], references: [id], onDelete: Cascade)
-  request      BookingRequest?       @relation(fields: [requestId], references: [id])
-  earningsTxns EarningsTransaction[]
+  companion         Companion                 @relation(fields: [companionId], references: [id], onDelete: Cascade)
+  request           BookingRequest?           @relation(fields: [requestId], references: [id])
+  earningsTxns      EarningsTransaction[]
+  extensionRequests SessionExtensionRequest[]
 
   @@map("sessions")
+}
+
+model SessionExtensionRequest {
+  id               String    @id
+  sessionId        String
+  bookingId        String
+  companionId      String
+  customerId       String
+  customerInitials String?
+  extraMinutes     Int
+  priceAmount      Decimal   @default(0) @db.Decimal(10, 2)
+  companionEarning Decimal   @default(0) @db.Decimal(10, 2)
+  currentEndTime   DateTime
+  proposedEndTime  DateTime
+  status           String    @default("PENDING")
+  declineReason    String?
+  paymentId        String?
+  expiresAt        DateTime
+  respondedAt      DateTime?
+  settledAt        DateTime?
+  auditLog         Json      @default("[]")
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  session Session @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, status])
+  @@index([bookingId, status])
+  @@index([companionId, status])
+  @@map("session_extension_requests")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

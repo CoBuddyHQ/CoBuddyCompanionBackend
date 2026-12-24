@@ -808,14 +808,16 @@ export class InternalService {
       memberSince,
       travelPreference,
       travelRadius: c.travelRadius ?? 10,
-      serviceCenter:
+      // Privacy P0: NEVER expose unrelated companion precise serviceCenter lat/lng to public/discovery APIs.
+      // Only expose approximate label + computed Haversine distanceKm.
+      serviceAreaLabel:
         c.workPreferences &&
         typeof c.workPreferences === 'object' &&
         !Array.isArray(c.workPreferences) &&
-        typeof (c.workPreferences as any).serviceCenter?.latitude === 'number' &&
-        typeof (c.workPreferences as any).serviceCenter?.longitude === 'number'
-          ? (c.workPreferences as any).serviceCenter
+        typeof (c.workPreferences as any).serviceCenter?.label === 'string'
+          ? (c.workPreferences as any).serviceCenter.label
           : null,
+      serviceCenter: null,
       ...(customerCoords &&
       c.workPreferences &&
       typeof c.workPreferences === 'object' &&
@@ -951,65 +953,314 @@ export class InternalService {
     return { success: true, session: updated };
   }
 
-  // ── S2S: EXTEND SESSION BY BOOKING ID ────────────────────────────────────────
-  async extendSessionByBooking(bookingId: string, extraMinutes: number) {
-    if (!Number.isInteger(extraMinutes) || extraMinutes < 30 || extraMinutes > 180) {
-      throw new BadRequestException('Extension must be 30–180 minutes');
+  // ── S2S: EXTEND SESSION BY BOOKING ID (DISABLED) ─────────────────────────────
+  async extendSessionByBooking(_bookingId: string, extraMinutes: number) {
+    if (!Number.isInteger(extraMinutes) || extraMinutes < 15 || extraMinutes > 180) {
+      throw new BadRequestException('Extension must be 15–180 minutes');
     }
-    const allowSimulated =
-      process.env.ALLOW_SIMULATED_PAYMENTS === 'true' &&
-      process.env.NODE_ENV !== 'production';
-    if (!allowSimulated) {
-      throw new ServiceUnavailableException(
-        'Internal session extension is disabled until customer approval and verified payment are available. No session or earnings state was changed.',
-      );
-    }
+    throw new ServiceUnavailableException(
+      'Direct unverified session extension is disabled. Use /extensions/apply-paid after Companion approval and verified payment.',
+    );
+  }
 
+  // ── S2S: NOTIFY COMPANION OF EXTENSION REQUEST / STATUS UPDATE ───────────────
+  async notifySessionExtension(
+    bookingId: string,
+    payload: {
+      extensionId: string;
+      status: string;
+      extraMinutes: number;
+      priceAmount?: number;
+      companionEarning?: number;
+      currentEndTime: string;
+      proposedEndTime: string;
+      expiresAt: string;
+      customerId: string;
+      customerInitials?: string;
+      declineReason?: string | null;
+      event?: 'requested' | 'cancelled' | 'expired' | 'payment_pending' | 'payment_failed';
+    },
+  ) {
+    if (!payload?.extensionId) {
+      throw new BadRequestException('extensionId is required');
+    }
     const session = await this.prisma.session.findFirst({
-      where: {
-        OR: [{ requestId: bookingId }, { id: bookingId }],
-      },
+      where: { OR: [{ requestId: bookingId }, { id: bookingId }] },
     });
     if (!session) {
       throw new NotFoundException(`Session for booking ${bookingId} not found`);
     }
-    if (!['active', 'extending'].includes(session.status)) {
-      throw new BadRequestException('Only an active session can be extended.');
-    }
 
-    const currentDuration = Math.max(30, session.durationMinutes || 60);
-    const currentEstimated = Number(session.estimatedTotal || 0);
-    const extraEarning = Math.max(0, Math.round((currentEstimated / currentDuration) * extraMinutes));
-    const baseEnd = session.scheduledEnd ? new Date(session.scheduledEnd) : new Date();
-    const nextEnd = new Date(baseEnd.getTime() + extraMinutes * 60 * 1000);
+    const currentEnd = new Date(payload.currentEndTime);
+    const proposedEnd = new Date(payload.proposedEndTime);
+    const expiresAt = new Date(payload.expiresAt);
+    const normalizedStatus = String(payload.status || 'PENDING').toUpperCase();
 
-    const updated = await this.prisma.session.update({
-      where: { id: session.id, status: session.status },
-      data: {
-        durationMinutes: currentDuration + extraMinutes,
-        scheduledEnd: nextEnd,
-        estimatedTotal: currentEstimated + extraEarning,
+    const record = await (this.prisma as any).sessionExtensionRequest.upsert({
+      where: { id: payload.extensionId },
+      create: {
+        id: payload.extensionId,
+        sessionId: session.id,
+        bookingId: session.requestId || bookingId,
+        companionId: session.companionId,
+        customerId: payload.customerId || session.customerId,
+        customerInitials: payload.customerInitials || session.customerInitials,
+        extraMinutes: Number(payload.extraMinutes),
+        priceAmount: Number(payload.priceAmount ?? payload.companionEarning ?? 0),
+        companionEarning: Number(payload.companionEarning ?? 0),
+        currentEndTime: Number.isFinite(currentEnd.getTime()) ? currentEnd : session.scheduledEnd,
+        proposedEndTime: Number.isFinite(proposedEnd.getTime()) ? proposedEnd : session.scheduledEnd,
+        status: normalizedStatus,
+        declineReason: payload.declineReason ?? null,
+        expiresAt: Number.isFinite(expiresAt.getTime()) ? expiresAt : new Date(Date.now() + 120_000),
+      },
+      update: {
+        status: normalizedStatus,
+        ...(payload.declineReason !== undefined ? { declineReason: payload.declineReason } : {}),
+        ...(Number.isFinite(expiresAt.getTime()) ? { expiresAt } : {}),
       },
     });
 
-    await this.prisma.notification.create({
-      data: {
-        companionId: session.companionId,
-        type: 'session' as any,
-        title: `Session Extended +${extraMinutes} min`,
-        body: `Customer extended the session by ${extraMinutes} minutes (+₹${extraEarning} estimated earning).`,
-        isRead: false,
-      },
-    }).catch(() => {});
+    const formatted = {
+      id: record.id,
+      sessionId: record.sessionId,
+      bookingId: record.bookingId,
+      companionId: record.companionId,
+      customerId: record.customerId,
+      customerInitials: record.customerInitials || session.customerInitials,
+      extraMinutes: record.extraMinutes,
+      priceAmount: Number(record.priceAmount),
+      companionEarning: Number(record.companionEarning),
+      currentEndTime: record.currentEndTime.toISOString(),
+      proposedEndTime: record.proposedEndTime.toISOString(),
+      status: record.status,
+      declineReason: record.declineReason ?? null,
+      expiresAt: record.expiresAt.toISOString(),
+      respondedAt: record.respondedAt?.toISOString?.() ?? null,
+      settledAt: record.settledAt?.toISOString?.() ?? null,
+    };
 
-    try {
-      this.notificationsGateway?.emitSessionUpdated(session.companionId, {
-        sessionId: session.id,
-        status: updated.status,
+    const isRequested = payload.event === 'requested' || normalizedStatus === 'PENDING';
+    const eventName = isRequested ? 'session:extension_requested' : 'session:extension_updated';
+    const serverTime = new Date().toISOString();
+
+    this.notificationsGateway?.emitSessionExtensionEvent?.(session.companionId, eventName, {
+      extension: formatted,
+      sessionId: session.id,
+      bookingId: session.requestId || bookingId,
+      serverTime,
+    });
+    this.sessionGateway?.emitToSession(session.id, eventName, {
+      extension: formatted,
+      sessionId: session.id,
+      bookingId: session.requestId || bookingId,
+      serverTime,
+    });
+
+    if (isRequested) {
+      const notif = await this.prisma.notification
+        .create({
+          data: {
+            companionId: session.companionId,
+            type: 'session' as any,
+            title: `Extension Request: +${formatted.extraMinutes} min`,
+            body: `${formatted.customerInitials || 'Customer'} wants to extend (+₹${formatted.companionEarning}). Tap to Accept or Decline.`,
+            data: JSON.stringify({
+              route: 'CPN_112_ExtendSessionConfirmation',
+              params: {
+                sessionId: session.id,
+                extensionId: formatted.id,
+                extendedMinutes: formatted.extraMinutes,
+                isReceiving: true,
+              },
+              sessionId: session.id,
+              extensionId: formatted.id,
+            }),
+            isRead: false,
+          },
+        })
+        .catch(() => null);
+      if (notif) {
+        this.notificationsGateway?.emitNotification?.(session.companionId, notif);
+      }
+    }
+
+    return { success: true, extension: formatted, serverTime };
+  }
+
+  // ── S2S: APPLY VERIFIED PAID EXTENSION (IDEMPOTENT) ──────────────────────────
+  async applyPaidSessionExtension(
+    bookingId: string,
+    payload: {
+      extensionId: string;
+      extraMinutes: number;
+      companionEarning: number;
+      endsAt: string;
+      totalMinutes: number;
+      extensionMinutes: number;
+      paymentId: string;
+      paidAt: string;
+      version?: number;
+    },
+  ) {
+    if (!payload?.extensionId || !payload?.paymentId || !payload?.endsAt) {
+      throw new BadRequestException('extensionId, paymentId, and endsAt are required.');
+    }
+    const nextEnd = new Date(payload.endsAt);
+    const paidAt = payload.paidAt ? new Date(payload.paidAt) : new Date();
+    if (!Number.isFinite(nextEnd.getTime())) {
+      throw new BadRequestException('Invalid endsAt timestamp.');
+    }
+    const extraMinutes = Number(payload.extraMinutes);
+    const companionEarning = Math.max(0, Number(payload.companionEarning || 0));
+    if (!Number.isInteger(extraMinutes) || extraMinutes < 15 || extraMinutes > 180) {
+      throw new BadRequestException('Invalid extraMinutes value.');
+    }
+
+    const session = await this.prisma.session.findFirst({
+      where: { OR: [{ requestId: bookingId }, { id: bookingId }] },
+    });
+    if (!session) {
+      throw new NotFoundException(`Session for booking ${bookingId} not found`);
+    }
+
+    const existingExt = await (this.prisma as any).sessionExtensionRequest?.findUnique?.({
+      where: { id: payload.extensionId },
+    });
+    if (existingExt?.status === 'PAID') {
+      return {
+        success: true,
+        duplicate: true,
+        endsAt: (session.endsAt || session.scheduledEnd)?.toISOString?.() ?? payload.endsAt,
+        durationMinutes: session.durationMinutes,
+        extensionMinutes: Number((session as any).extensionMinutes ?? 0),
+        serverTime: new Date().toISOString(),
+      };
+    }
+
+    const nextTotalMinutes = Number.isFinite(Number(payload.totalMinutes))
+      ? Number(payload.totalMinutes)
+      : Math.max(30, Number(session.durationMinutes || 60)) + extraMinutes;
+    const nextExtensionMinutes = Number.isFinite(Number(payload.extensionMinutes))
+      ? Number(payload.extensionMinutes)
+      : Math.max(0, Number((session as any).extensionMinutes ?? 0)) + extraMinutes;
+    const nextEstimated = Number(session.estimatedTotal || 0) + companionEarning;
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      await (tx as any).sessionExtensionRequest.upsert({
+        where: { id: payload.extensionId },
+        create: {
+          id: payload.extensionId,
+          sessionId: session.id,
+          bookingId: session.requestId || bookingId,
+          companionId: session.companionId,
+          customerId: session.customerId,
+          customerInitials: session.customerInitials,
+          extraMinutes,
+          priceAmount: companionEarning,
+          companionEarning,
+          currentEndTime: session.endsAt || session.scheduledEnd,
+          proposedEndTime: nextEnd,
+          status: 'PAID',
+          paymentId: payload.paymentId,
+          expiresAt: paidAt,
+          settledAt: paidAt,
+        },
+        update: {
+          status: 'PAID',
+          paymentId: payload.paymentId,
+          proposedEndTime: nextEnd,
+          settledAt: paidAt,
+        },
       });
-    } catch {}
 
-    return { success: true, session: updated, extraEarning };
+      return tx.session.update({
+        where: { id: session.id },
+        data: {
+          status: ['completed', 'cancelled', 'no_show'].includes(session.status)
+            ? session.status
+            : 'active',
+          durationMinutes: nextTotalMinutes,
+          extensionMinutes: nextExtensionMinutes,
+          endsAt: nextEnd,
+          scheduledEnd: nextEnd,
+          estimatedTotal: nextEstimated,
+          version: { increment: 1 },
+        } as any,
+      });
+    });
+
+    const serverTime = new Date().toISOString();
+    const syncPayload = {
+      sessionId: updated.id,
+      bookingId: session.requestId || bookingId,
+      status: updated.status,
+      endsAt: nextEnd.toISOString(),
+      scheduledEnd: nextEnd.toISOString(),
+      durationMinutes: nextTotalMinutes,
+      extensionMinutes: nextExtensionMinutes,
+      estimatedTotal: nextEstimated,
+      extensionId: payload.extensionId,
+      version: Number((updated as any).version ?? 0),
+      serverTime,
+    };
+
+    const endLabel = nextEnd.toLocaleTimeString('en-IN', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    });
+    const notif = await this.prisma.notification
+      .create({
+        data: {
+          companionId: session.companionId,
+          type: 'session' as any,
+          title: `Extension Confirmed (+${extraMinutes} min)`,
+          body: `Payment verified! Session now ends at ${endLabel} (+₹${companionEarning} earning).`,
+          data: JSON.stringify({
+            sessionId: session.id,
+            extensionId: payload.extensionId,
+            endsAt: nextEnd.toISOString(),
+          }),
+          isRead: false,
+        },
+      })
+      .catch(() => null);
+    if (notif) {
+      this.notificationsGateway?.emitNotification?.(session.companionId, notif);
+    }
+
+    this.notificationsGateway?.emitSessionUpdated?.(session.companionId, syncPayload);
+    this.notificationsGateway?.emitSessionExtensionEvent?.(
+      session.companionId,
+      'session:extension_updated',
+      {
+        extension: {
+          id: payload.extensionId,
+          status: 'PAID',
+          extraMinutes,
+          companionEarning,
+          proposedEndTime: nextEnd.toISOString(),
+          settledAt: paidAt.toISOString(),
+        },
+        ...syncPayload,
+      },
+    );
+    this.sessionGateway?.emitToSession(session.id, 'session:updated', syncPayload);
+    this.sessionGateway?.emitToSession(session.id, 'session:extension_updated', {
+      extension: {
+        id: payload.extensionId,
+        status: 'PAID',
+        extraMinutes,
+        companionEarning,
+        proposedEndTime: nextEnd.toISOString(),
+        settledAt: paidAt.toISOString(),
+      },
+      ...syncPayload,
+    });
+
+    this.logger.log(`[S2S] Applied paid extension ${payload.extensionId} to session ${session.id} (endsAt=${nextEnd.toISOString()}).`);
+    return { success: true, ...syncPayload };
   }
 
   // ── S2S: CREDIT TIP BY BOOKING ID ─────────────────────────────────────────

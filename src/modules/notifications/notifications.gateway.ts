@@ -192,9 +192,39 @@ export class NotificationsGateway
     }
   }
 
-  emitSessionUpdated(companionId: string, session: { sessionId: string; status: string }) {
+  emitSessionUpdated(
+    companionId: string,
+    session: {
+      sessionId: string;
+      status: string;
+      endsAt?: string | null;
+      scheduledEnd?: string | null;
+      durationMinutes?: number;
+      extensionMinutes?: number;
+      estimatedTotal?: number;
+      serverTime?: string;
+      version?: number;
+      extensionId?: string;
+    },
+  ) {
     if (this.server && companionId) {
-      this.server.to(`companion_${companionId}`).emit('session_updated', session);
+      this.server.to(`companion_${companionId}`).emit('session_updated', {
+        ...session,
+        serverTime: session.serverTime || new Date().toISOString(),
+      });
+    }
+  }
+
+  emitSessionExtensionEvent(
+    companionId: string,
+    event: 'session:extension_requested' | 'session:extension_updated',
+    payload: Record<string, any>,
+  ) {
+    if (this.server && companionId) {
+      this.server.to(`companion_${companionId}`).emit(event, {
+        ...payload,
+        serverTime: payload.serverTime || new Date().toISOString(),
+      });
     }
   }
 

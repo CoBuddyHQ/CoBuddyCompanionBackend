@@ -3,6 +3,7 @@ import { KycController } from './kyc.controller';
 import { KycService } from './kyc.service';
 import { ProgressEngineService } from './progress-engine.service';
 import { FaceVerificationService } from './face-verification.service';
+import { LivenessSessionService } from './liveness-session.service';
 import { CashfreeSecureIdService } from './cashfree-secure-id.service';
 import { InternalModule } from '../internal/internal.module';
 import { MasterDataModule } from '../master-data/master-data.module';
@@ -10,7 +11,7 @@ import { MasterDataModule } from '../master-data/master-data.module';
 @Module({ 
   imports: [InternalModule, MasterDataModule],
   controllers: [KycController], 
-  providers: [KycService, ProgressEngineService, FaceVerificationService, CashfreeSecureIdService],
-  exports: [KycService, ProgressEngineService, FaceVerificationService, CashfreeSecureIdService]
+  providers: [KycService, ProgressEngineService, FaceVerificationService, LivenessSessionService, CashfreeSecureIdService],
+  exports: [KycService, ProgressEngineService, FaceVerificationService, LivenessSessionService, CashfreeSecureIdService]
 })
 export class KycModule {}

@@ -24,6 +24,7 @@ import { UploadsModule } from './modules/uploads/uploads.module';
 import { SettingsModule } from './modules/settings/settings.module';
 import { PaymentsModule } from './modules/payments/payments.module';
 import { InternalModule } from './modules/internal/internal.module';
+import { MapsModule } from './modules/maps/maps.module';
 import { MasterDataModule } from './modules/master-data/master-data.module';
 
 import { ServeStaticModule } from '@nestjs/serve-static';
@@ -74,6 +75,7 @@ import { AppController } from './app.controller';
     SettingsModule,
     PaymentsModule,
     InternalModule,
+    MapsModule,
     MasterDataModule,
   ],
   controllers: [AppController],

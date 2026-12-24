@@ -4,7 +4,7 @@ import { KycService } from './kyc.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CurrentCompanion } from '../../common/decorators/current-companion.decorator';
 import { JwtPayload } from '../auth/strategies/jwt.strategy';
-import { BasicDetailsDto, SaveDeclarationDto, SubmitGovernmentIdDto, UpdateGovernmentIdTypeDto, SubmitSelfieDto, SaveAddressDto, SavePanDto, SaveBankDto, VerifyBankDto, SaveUpiDto, VerifyUpiDto, InitiateGovtIdDto, VerifyGovtIdOtpDto, StartDigiLockerDto } from './dto/kyc.dto';
+import { BasicDetailsDto, SaveDeclarationDto, SubmitGovernmentIdDto, UpdateGovernmentIdTypeDto, SubmitSelfieDto, SaveAddressDto, SavePanDto, SaveBankDto, VerifyBankDto, SaveUpiDto, VerifyUpiDto, InitiateGovtIdDto, VerifyGovtIdOtpDto, StartDigiLockerDto, CreateLivenessSessionDto, VerifyLivenessSessionDto } from './dto/kyc.dto';
 
 @ApiTags('KYC')
 @ApiBearerAuth('companion-jwt')
@@ -100,6 +100,22 @@ export class KycController {
   @ApiOperation({ summary: 'Submit selfie/liveness video — SelfieCaptureScreen' })
   submitSelfie(@CurrentCompanion() c: JwtPayload, @Body() dto: SubmitSelfieDto) {
     return this.kycService.submitSelfie(c.sub, dto);
+  }
+
+  /** POST /companion/kyc/liveness/session — Issue nonce + randomized challenges */
+  @Post('companion/kyc/liveness/session')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Create server-bound active liveness session (consent + nonce + expiry)' })
+  createLivenessSession(@CurrentCompanion() c: JwtPayload, @Body() dto: CreateLivenessSessionDto) {
+    return this.kycService.createLivenessSession(c.sub, dto.consentAccepted);
+  }
+
+  /** POST /companion/kyc/liveness/verify — Verify single front-camera selfie bound to nonce */
+  @Post('companion/kyc/liveness/verify')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Verify single live selfie against server nonce & anti-spoofing provider' })
+  verifyLivenessSession(@CurrentCompanion() c: JwtPayload, @Body() dto: VerifyLivenessSessionDto) {
+    return this.kycService.verifyLivenessSession(c.sub, dto.sessionId, dto.nonce, dto.consentAccepted, dto.imageUrl);
   }
 
   /** POST /companion/kyc/address — Endpoints.KYC.SAVE_ADDRESS */
