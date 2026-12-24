@@ -403,3 +403,12 @@ npm run lint
 
 * **Audio-Only Signaling (`sessions.controller.ts`, `sessions.service.ts`, `internal.service.ts`)**: Removed `call_video_toggle`, `call_upgrade_request`, `call_upgrade_accept`, `call_upgrade_decline`, and `callType`.
 * **Deploy & APKs**: Azure deploy `50755142639` (**success**, `2cb820c`, `/health/ready` `200`). Published: [Companion v1.0.105](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.105) (run `50755164094`, ARM64 `47.35 MB` / x86_64 `51.70 MB` / Universal `135.27 MB`) · [Customer v1.0.51](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.51) (run `50755154072`, ARM64 `44.73 MB` / x86_64 `49.23 MB` / Universal `130.83 MB`).
+
+---
+
+## 18. December 24, 2026 (Batch 5) — Cashfree UPI VPA Verify, RazorpayX Payout Isolation & Audit Fixes
+
+* **Deployed**: Commits `a9eaf0c` + `a47527e` (`axios@1.23.0`, `mysql2@3.27.0` audit overrides), Azure deploy `51620858805` (**success**). Published APKs: [Companion v1.0.106](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.106) (run `51619672184`, ARM64 `47.36 MB` / x86_64 `51.70 MB` / Universal `135.28 MB`) · [Customer v1.0.52](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.52) (run `51619659265`, ARM64 `44.72 MB` / x86_64 `49.23 MB` / Universal `130.83 MB`).
+* **Cashfree Secure ID UPI VPA Verify (`cashfree-secure-id.service.ts`, `kyc.controller.ts`, `kyc.service.ts`)**: Added `POST /companion/kyc/upi/verify` calling `/upi/penny-drop` with explicit consent, masking raw VPA/linked bank numbers, and strict sandbox isolation (`sandboxVerified` never promotes live `upiVerified`).
+* **Isolated RazorpayX Payouts (`src/config/payments.ts`, `payments.service.ts`, `earnings.service.ts`)**: Strict `PAYOUT_MODE` (`test` | `live` | `disabled`) reading `RAZORPAYX_*` separately from PG keys, `RAZORPAYX_UPI_PAYOUTS_ENABLED` eligibility gate, `X-Payout-Idempotency`, `RAZORPAYX_WEBHOOK_SECRET` verification, `GET /companion/earnings/payout/config`, and `POST /companion/earnings/payout/:payoutId/approve-test` (forbidden in production/live).
+* **Verification**: Payment/KYC Jest **3/3 suites (25/25 tests) PASS**, CI build + `npm audit --omit=dev --audit-level=high` **PASS**.
