@@ -412,3 +412,31 @@ npm run lint
 * **Cashfree Secure ID UPI VPA Verify (`cashfree-secure-id.service.ts`, `kyc.controller.ts`, `kyc.service.ts`)**: Added `POST /companion/kyc/upi/verify` calling `/upi/penny-drop` with explicit consent, masking raw VPA/linked bank numbers, and strict sandbox isolation (`sandboxVerified` never promotes live `upiVerified`).
 * **Isolated RazorpayX Payouts (`src/config/payments.ts`, `payments.service.ts`, `earnings.service.ts`)**: Strict `PAYOUT_MODE` (`test` | `live` | `disabled`) reading `RAZORPAYX_*` separately from PG keys, `RAZORPAYX_UPI_PAYOUTS_ENABLED` eligibility gate, `X-Payout-Idempotency`, `RAZORPAYX_WEBHOOK_SECRET` verification, `GET /companion/earnings/payout/config`, and `POST /companion/earnings/payout/:payoutId/approve-test` (forbidden in production/live).
 * **Verification**: Payment/KYC Jest **3/3 suites (25/25 tests) PASS**, CI build + `npm audit --omit=dev --audit-level=high` **PASS**.
+
+---
+
+## 19. December 24, 2026 (Local / Unpushed) — Maps Proxy, Privacy Fix & Throttled Live Location
+
+* **Discovery Privacy Fix (`internal.service.ts`)**: Removed exact `serviceCenter.{latitude,longitude}` leak from public/discovery payloads (`serviceCenter: null`, returning only `serviceAreaLabel` + `distanceKm`).
+* **Maps Proxy (`src/modules/maps/`)**: Added `/api/v1/companion/maps/*` mirror (Places New, Geocoding v4, Routes v2, caching, daily demo quota guard, prod demo block).
+* **Live GPS Security & Sync (`session.gateway.ts`, `sessions.service.ts`, `safety.service.ts`)**: Enforced accuracy (`0–5000m`), consent revocation stop, monotonic timestamps, **2s per-session throttle**, best-effort S2S relay to Customer booking room (zero Google calls per GPS tick), and Admin S2S sync on `resolveSOS()`.
+* **Verification**: Jest **4/4 suites (12/12 tests) PASS**, `nest build` **exit 0**. Kept **local / unpushed**.
+
+
+---
+
+## 19. December 24, 2026 (Local / Unpushed) — Server-Bound Active Liveness Nonce, Consent & Verified-ID Age Check
+
+* **Liveness Sessions (`src/modules/kyc/liveness-session.service.ts`, `kyc.controller.ts`, `kyc.service.ts`, `dto/kyc.dto.ts`)**: Added `POST /companion/kyc/liveness/session` and `POST /companion/kyc/liveness/verify` binding each single front-camera selfie attempt to explicit consent, CSPRNG single-use nonce, 5-min expiry, authenticated companion ID, randomized challenge sequence, `FaceVerificationService`, strict sandbox isolation (`sandboxResultOnly`), and 18+ age eligibility strictly from verified ID/profile DOB.
+* **Verification**: Jest **7/7 KYC suites (46/46 tests) PASS**; `nest build` exit `0`; secret scan **0 hits**. Kept **local / unpushed**.
+
+### Authoritative Session Extension Lifecycle & Cross-App Timer Sync
+
+- **Root Cause Fixed (Local, Pending Push/Release)**: Removed direct unverified `extendSession` bypasses and immediate local timer increments on both mobile apps. Fixed Customer `sessionClock.ts` double-counting `extensionMinutes` when `endsAt` is present.
+- **Approval + Payment-Gated Flow**: Customer requests quote (`POST /sessions/:id/extensions/quote`) → creates `PENDING` extension (`POST /sessions/:id/extensions`, timer unchanged) → Companion receives real-time `session:extension_requested` modal/notification with **Accept / Decline** + expiry countdown → Customer pays via verified **Razorpay Checkout** (`EXT:<extId>`) or isolated **CoBuddy Credits** bucket → Only upon verified settlement does one authoritative server `endsAt` timestamp update and broadcast (`session:updated` + `serverTime`) to Customer, Companion, and Admin (`EXTENDED` with updated `endTime`, `durationMins`, and amounts).
+- **Clock-Skew Sync & Recovery**: Both apps compute remaining time from `endsAt` + `serverTime` offset, recover open requests on `AppState` resume/reconnect/polling, and auto-expire open requests when a session ends or cancels.
+
+### Global 3-Mode Theme & Companion Identity Status
+
+- **Appearance (Light / Dark / System Default)**: Both Customer and Companion apps now persist a 3-mode theme preference (`light`, `dark`, `system`) across restarts and account sessions, reacting immediately to OS theme changes via `Appearance.addChangeListener`. Replaced hardcoded dark-only colors in `GitHubUpdatePrompt`, `LiveBookingMapCard` (plus dark/light CartoDB tiles), and Companion `ActiveSessionScreen`. Added optional `CoBuddySystemUi` Android system-bar sync (takes effect on rebuilt APKs).
+- **Companion Identity & KYC Status Screen**: `Profile > More > Identity Verification (KYC)` now opens a read-only `IdentityVerificationStatusScreen` backed by `kycSummary` in `GET /companion/kyc/status` — showing separate statuses for Aadhaar/Govt ID, Selfie/Liveness, PAN, Bank payout, and UPI payout, masked details only, sandbox/demo badge, rejection reason + resubmit, remaining steps, and retry on network errors (never auto-restarts KYC when verified).

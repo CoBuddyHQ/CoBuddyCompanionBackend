@@ -446,13 +446,19 @@ export class SessionsService {
     this.guardTransition(session.status, 'active');
 
     const sessionStartTime = new Date();
+    const authoritativeEnd = new Date(
+      sessionStartTime.getTime() + Math.max(15, Number(session.durationMinutes || 60)) * 60_000,
+    );
 
     const updated = await this.prisma.session.update({
       where: { id: session.id, status: session.status },
       data: {
         status: 'active',
         checkInTime: sessionStartTime,
-      },
+        endsAt: authoritativeEnd,
+        scheduledEnd: authoritativeEnd,
+        version: { increment: 1 },
+      } as any,
     });
 
     // Notify companion — session is now LIVE
@@ -488,57 +494,205 @@ export class SessionsService {
   }
 
   // ── POST /companion/sessions/:sessionId/extend/request ───────────────────
-  async requestExtension(companionId: string, sessionId: string, extraMinutes: number) {
-    if (extraMinutes < 30 || extraMinutes > 180) throw new BadRequestException('Extension must be 30–180 minutes');
-    const allowSimulated =
-      process.env.ALLOW_SIMULATED_PAYMENTS === 'true' &&
-      process.env.NODE_ENV !== 'production';
-    if (!allowSimulated) {
-      throw new ServiceUnavailableException(
-        'Session extensions are unavailable until customer approval and payment processing are connected. No session or earnings state was changed.',
-      );
+  async requestExtension(_companionId: string, _sessionId: string, extraMinutes: number) {
+    if (extraMinutes < 15 || extraMinutes > 180) {
+      throw new BadRequestException('Extension must be 15–180 minutes');
     }
-
-    const session = await this.findSessionOrThrow(companionId, sessionId);
-    if (!['active', 'extending'].includes(session.status)) {
-      throw new BadRequestException('Only an active session can be extended.');
-    }
-
-    const currentDuration = Math.max(30, session.durationMinutes || 60);
-    const currentEstimated = Number(session.estimatedTotal || 0);
-    const extraEarning = Math.max(0, Math.round((currentEstimated / currentDuration) * extraMinutes));
-    const baseEnd = session.scheduledEnd ? new Date(session.scheduledEnd) : new Date();
-    const nextEnd = new Date(baseEnd.getTime() + extraMinutes * 60 * 1000);
-
-    const updated = await this.prisma.session.update({
-      where: { id: session.id, status: session.status },
-      data: {
-        status: 'active',
-        durationMinutes: currentDuration + extraMinutes,
-        scheduledEnd: nextEnd,
-        estimatedTotal: currentEstimated + extraEarning,
-      },
-    });
-
-    if (session.requestId && this.internalBridgeService) {
-      await this.notifyCustomerBackendOfSessionUpdate(session.requestId, {
-        status: 'in_progress',
-        sessionId: session.id,
-        extraMinutes,
-      }).catch(() => this.logger.warn('Failed to sync session extension to Customer Backend.'));
-    }
-
-    return {
-      ...this.toSessionResponse(updated),
-      extraMinutes,
-      extraEarning,
-      extensionConfirmed: true,
-    };
+    throw new ServiceUnavailableException(
+      'Direct extension mutation is disabled. Customers initiate extensions and Companion responds via /extensions/:extId/respond; timers update only after verified payment.',
+    );
   }
 
   // ── POST /companion/sessions/:sessionId/extend/confirm ────────────────────
   async confirmExtension(companionId: string, sessionId: string, extraMinutes: number) {
     return this.requestExtension(companionId, sessionId, extraMinutes);
+  }
+
+  // ── GET /companion/sessions/:sessionId/extensions ─────────────────────────
+  async listExtensions(companionId: string, sessionId: string) {
+    const session = await this.findSessionOrThrow(companionId, sessionId);
+    const now = new Date();
+    if ((this.prisma as any).sessionExtensionRequest?.findMany) {
+      const overdue = await (this.prisma as any).sessionExtensionRequest.findMany({
+        where: {
+          sessionId: session.id,
+          status: { in: ['PENDING', 'ACCEPTED', 'PAYMENT_PENDING'] },
+          expiresAt: { lte: now },
+        },
+      });
+      for (const row of overdue) {
+        await (this.prisma as any).sessionExtensionRequest.updateMany({
+          where: { id: row.id, status: row.status },
+          data: { status: 'EXPIRED' },
+        });
+      }
+      const rows = await (this.prisma as any).sessionExtensionRequest.findMany({
+        where: { sessionId: session.id },
+        orderBy: { createdAt: 'desc' },
+        take: 20,
+      });
+      const formatted = rows.map((r: any) => ({
+        id: r.id,
+        sessionId: r.sessionId,
+        bookingId: r.bookingId,
+        companionId: r.companionId,
+        customerId: r.customerId,
+        customerInitials: r.customerInitials || session.customerInitials,
+        extraMinutes: r.extraMinutes,
+        priceAmount: Number(r.priceAmount),
+        companionEarning: Number(r.companionEarning),
+        currentEndTime: r.currentEndTime?.toISOString?.() ?? r.currentEndTime,
+        proposedEndTime: r.proposedEndTime?.toISOString?.() ?? r.proposedEndTime,
+        status: r.status,
+        declineReason: r.declineReason ?? null,
+        expiresAt: r.expiresAt?.toISOString?.() ?? r.expiresAt,
+        respondedAt: r.respondedAt?.toISOString?.() ?? null,
+        settledAt: r.settledAt?.toISOString?.() ?? null,
+      }));
+      const activeExtension =
+        formatted.find((r: any) =>
+          ['PENDING', 'ACCEPTED', 'PAYMENT_PENDING'].includes(r.status),
+        ) ?? null;
+      return {
+        serverTime: now.toISOString(),
+        session: this.toSessionResponse(session),
+        activeExtension,
+        extensions: formatted,
+      };
+    }
+    return {
+      serverTime: now.toISOString(),
+      session: this.toSessionResponse(session),
+      activeExtension: null,
+      extensions: [],
+    };
+  }
+
+  // ── POST /companion/sessions/:sessionId/extensions/:extId/respond ─────────
+  async respondToExtension(
+    companionId: string,
+    sessionId: string,
+    extId: string,
+    action: 'accept' | 'decline',
+    reason?: string,
+  ) {
+    if (!['accept', 'decline'].includes(action)) {
+      throw new BadRequestException('action must be accept or decline');
+    }
+    const session = await this.findSessionOrThrow(companionId, sessionId);
+    if (!['active', 'extending'].includes(session.status)) {
+      throw new ConflictException('Only an active session can accept an extension.');
+    }
+    const bookingId = session.requestId || session.id;
+    const customerBackendUrl = (process.env.CUSTOMER_API_URL || '').trim().replace(/\/+$/, '');
+    const internalToken = (process.env.INTERNAL_SERVICE_SECRET || '').trim();
+    if (!customerBackendUrl || !internalToken) {
+      throw new ServiceUnavailableException('Extension approval service is not configured.');
+    }
+
+    const res = await fetch(
+      `${customerBackendUrl}/api/v1/internal/sessions/${encodeURIComponent(bookingId)}/extensions/${encodeURIComponent(extId)}/respond`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-internal-service-key': internalToken,
+        },
+        body: JSON.stringify({ action, companionId, reason }),
+        signal: AbortSignal.timeout(12000),
+      },
+    );
+    const body: any = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const msg = body?.message || 'Could not record extension decision.';
+      if (res.status === 404) throw new NotFoundException(msg);
+      if (res.status === 409) throw new ConflictException(msg);
+      if (res.status === 400) throw new BadRequestException(msg);
+      throw new ServiceUnavailableException(msg);
+    }
+
+    const data = body?.data ?? body;
+    const ext = data?.extension;
+    if (ext && (this.prisma as any).sessionExtensionRequest?.upsert) {
+      await (this.prisma as any).sessionExtensionRequest
+        .upsert({
+          where: { id: ext.id || extId },
+          create: {
+            id: ext.id || extId,
+            sessionId: session.id,
+            bookingId,
+            companionId,
+            customerId: session.customerId,
+            customerInitials: session.customerInitials,
+            extraMinutes: Number(ext.extraMinutes || 30),
+            priceAmount: Number(ext.priceAmount || 0),
+            companionEarning: Number(ext.companionEarning || 0),
+            currentEndTime: ext.currentEndTime ? new Date(ext.currentEndTime) : session.scheduledEnd,
+            proposedEndTime: ext.proposedEndTime ? new Date(ext.proposedEndTime) : session.scheduledEnd,
+            status: ext.status || (action === 'accept' ? 'ACCEPTED' : 'DECLINED'),
+            declineReason: ext.declineReason ?? reason ?? null,
+            expiresAt: ext.expiresAt ? new Date(ext.expiresAt) : new Date(Date.now() + 300_000),
+            respondedAt: ext.respondedAt ? new Date(ext.respondedAt) : new Date(),
+          },
+          update: {
+            status: ext.status || (action === 'accept' ? 'ACCEPTED' : 'DECLINED'),
+            declineReason: ext.declineReason ?? reason ?? null,
+            ...(ext.expiresAt ? { expiresAt: new Date(ext.expiresAt) } : {}),
+            respondedAt: ext.respondedAt ? new Date(ext.respondedAt) : new Date(),
+          },
+        })
+        .catch(() => {});
+    }
+
+    const serverTime = new Date().toISOString();
+    this.notificationsGateway?.emitSessionExtensionEvent?.(
+      companionId,
+      'session:extension_updated',
+      { extension: ext, sessionId: session.id, bookingId, serverTime },
+    );
+    this.sessionGateway?.emitToSession(session.id, 'session:extension_updated', {
+      extension: ext,
+      sessionId: session.id,
+      bookingId,
+      serverTime,
+    });
+
+    return {
+      extension: ext,
+      session: this.toSessionResponse(session),
+      serverTime,
+    };
+  }
+
+  private async expireOpenExtensionsForSession(session: any, reason: string) {
+    if ((this.prisma as any).sessionExtensionRequest?.updateMany) {
+      await (this.prisma as any).sessionExtensionRequest
+        .updateMany({
+          where: {
+            sessionId: session.id,
+            status: { in: ['PENDING', 'ACCEPTED', 'PAYMENT_PENDING'] },
+          },
+          data: { status: 'EXPIRED', declineReason: reason },
+        })
+        .catch(() => {});
+    }
+    const bookingId = session.requestId;
+    const customerBackendUrl = (process.env.CUSTOMER_API_URL || '').trim().replace(/\/+$/, '');
+    const internalToken = (process.env.INTERNAL_SERVICE_SECRET || '').trim();
+    if (bookingId && customerBackendUrl && internalToken) {
+      void fetch(
+        `${customerBackendUrl}/api/v1/internal/sessions/${encodeURIComponent(bookingId)}/extensions/reconcile-ended`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-internal-service-key': internalToken,
+          },
+          body: JSON.stringify({ reason }),
+          signal: AbortSignal.timeout(5000),
+        },
+      ).catch(() => {});
+    }
   }
 
   // ── POST /companion/sessions/:sessionId/end-early ─────────────────────────
@@ -564,6 +718,7 @@ export class SessionsService {
     });
 
     await this._finalizeEarnings(companionId, session.id, confirmed, session);
+    void this.expireOpenExtensionsForSession(updated, reason || 'early_end').catch(() => {});
 
     // S2S cross-backend sync to Customer Backend (early end)
     if (session.requestId) {
@@ -614,6 +769,7 @@ export class SessionsService {
     );
 
     this.logger.log(`Session ${session.id} cancelled by companion ${companionId}`);
+    void this.expireOpenExtensionsForSession(updated, 'session_cancelled').catch(() => {});
 
     // S2S cross-backend sync to Customer Backend
     if (session.requestId) {
@@ -709,6 +865,7 @@ export class SessionsService {
     });
 
     await this._finalizeEarnings(companionId, session.id, confirmed, session);
+    void this.expireOpenExtensionsForSession(updated, 'session_completed').catch(() => {});
 
     // S2S cross-backend sync to Customer Backend
     if (session.requestId) {
@@ -1307,6 +1464,23 @@ export class SessionsService {
     }
 
     this.lastLocationTimestampBySession.set(session.id, pingMs);
+    // Best-effort S2S relay to Customer booking-scoped Socket.IO room (never calls Google APIs)
+    const customerApiUrl = (process.env.CUSTOMER_API_URL || '').replace(/\/+$/, '');
+    if (customerApiUrl && internalToken) {
+      void fetch(`${customerApiUrl}/api/v1/internal/chat/location-relay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-internal-service-key': internalToken },
+        body: JSON.stringify({
+          bookingId: session.requestId || session.id,
+          userType: 'COMPANION',
+          latitude,
+          longitude,
+          accuracy: dto.accuracy ?? null,
+          timestamp: pingDate.toISOString(),
+        }),
+        signal: AbortSignal.timeout(4000),
+      }).catch(() => {});
+    }
     return {
       success: true,
       accepted: true,
@@ -1326,6 +1500,20 @@ export class SessionsService {
       companionId,
       reason,
     );
+    const customerApiUrl = (process.env.CUSTOMER_API_URL || '').replace(/\/+$/, '');
+    const internalToken = process.env.INTERNAL_SERVICE_SECRET;
+    if (customerApiUrl && internalToken) {
+      void fetch(`${customerApiUrl}/api/v1/internal/chat/location-relay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-internal-service-key': internalToken },
+        body: JSON.stringify({
+          bookingId: session.requestId || session.id,
+          stopped: true,
+          reason,
+        }),
+        signal: AbortSignal.timeout(4000),
+      }).catch(() => {});
+    }
     return {
       success: true,
       stopped: true,
@@ -1507,6 +1695,15 @@ export class SessionsService {
 
   // Returns EXACT Session interface from store.types.ts
   toSessionResponse(session: any) {
+    const durationMinutes = Number(session.durationMinutes || 60);
+    const extensionMinutes = Math.max(0, Number(session.extensionMinutes ?? 0));
+    const explicitEnd = session.endsAt ? new Date(session.endsAt) : null;
+    const computedEnd =
+      explicitEnd && Number.isFinite(explicitEnd.getTime())
+        ? explicitEnd
+        : session.checkInTime && Number.isFinite(new Date(session.checkInTime).getTime())
+          ? new Date(new Date(session.checkInTime).getTime() + durationMinutes * 60_000)
+          : session.scheduledEnd;
     return {
       sessionId: session.id,
       requestId: session.requestId ?? null,
@@ -1534,8 +1731,13 @@ export class SessionsService {
         landmark: session.venueLandmark,
       },
       scheduledStart: session.scheduledStart.toISOString(),
-      scheduledEnd: session.scheduledEnd.toISOString(),
-      durationMinutes: session.durationMinutes,
+      scheduledEnd: computedEnd?.toISOString?.() ?? session.scheduledEnd.toISOString(),
+      endsAt: computedEnd?.toISOString?.() ?? session.scheduledEnd.toISOString(),
+      serverTime: new Date().toISOString(),
+      durationMinutes,
+      baseDurationMinutes: Math.max(0, durationMinutes - extensionMinutes),
+      extensionMinutes,
+      version: Number(session.version ?? 0),
       language: session.language,
       baseEarning: Number(session.baseEarning),
       bonusEarning: Number(session.bonusEarning),

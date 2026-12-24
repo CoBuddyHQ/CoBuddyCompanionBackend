@@ -268,10 +268,8 @@ describe('InternalService companion reactivation boundary', () => {
     expect(result.companions).toHaveLength(1);
     expect(result.companions[0].id).toBe('near-comp');
     expect(result.companions[0].distanceKm).toBeLessThan(2);
-    expect(result.companions[0].serviceCenter).toEqual({
-      latitude: 23.26,
-      longitude: 77.42,
-      label: 'Bhopal Center',
-    });
+    // Privacy P0: exact serviceCenter coordinates are never leaked to public discovery.
+    expect(result.companions[0].serviceCenter).toBeNull();
+    expect(result.companions[0].serviceAreaLabel).toBe('Bhopal Center');
   });
 });

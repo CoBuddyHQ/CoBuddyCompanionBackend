@@ -29,6 +29,23 @@ export interface OnboardingStatus {
   hasStarted: boolean;   // true when completedModules.length > 0
   termsAccepted: boolean;
   termsAcceptedAt?: string | null;
+  kycSummary: {
+    overallStatus: 'verified' | 'pending_review' | 'rejected' | 'incomplete' | 'not_started';
+    isSandbox: boolean;
+    rejectionReason: string | null;
+    submittedAt: string | null;
+    approvedAt: string | null;
+    rejectedAt: string | null;
+    payoutReady: boolean;
+    remainingSteps: string[];
+    steps: {
+      identity: { status: 'verified' | 'submitted' | 'rejected' | 'not_started'; documentType: string | null; maskedValue: string | null; label: string };
+      selfie: { status: 'verified' | 'submitted' | 'not_started'; hasLiveness: boolean; label: string };
+      pan: { status: 'verified' | 'submitted' | 'not_started'; maskedValue: string | null; label: string };
+      bank: { status: 'verified' | 'pending' | 'not_started'; bankName: string | null; maskedValue: string | null; label: string };
+      upi: { status: 'submitted' | 'not_started'; maskedValue: string | null; label: string };
+    };
+  };
 }
 
 @Injectable()
@@ -231,6 +248,33 @@ export class ProgressEngineService {
                 ? 'Your identity and selfie are submitted and awaiting Admin final review.'
                 : 'Photos are queued for manual review against your private selfie (no repeat Aadhaar KYC required).';
 
+    const isSandbox = Boolean(
+      (process.env.CASHFREE_SECURE_ID_BASE_URL || '').toLowerCase().includes('sandbox') ||
+      (process.env.NODE_ENV !== 'production' && process.env.ALLOW_SIMULATED_PAYMENTS === 'true'),
+    );
+    const overallStatus: OnboardingStatus['kycSummary']['overallStatus'] = kycApproved
+      ? 'verified'
+      : verificationStatus === 'rejected'
+        ? 'rejected'
+        : isAwaitingAdminReview
+          ? 'pending_review'
+          : aadhaarKycDone || liveSelfieSaved || Boolean(kyc.maskedPan) || Boolean(kyc.maskedBankAccount)
+            ? 'incomplete'
+            : 'not_started';
+    const remainingSteps: string[] = [];
+    if (!aadhaarKycDone) remainingSteps.push('Government ID (Aadhaar / PAN / Driving Licence)');
+    if (!liveSelfieSaved) remainingSteps.push('Live Selfie & Liveness Check');
+    if (!kyc.maskedPan) remainingSteps.push('PAN Tax Details');
+    if (!kyc.addressLine1 || !kyc.addressCity || !kyc.addressPinCode) remainingSteps.push('Residential Address');
+    if (!isDeclarationDone) remainingSteps.push('Background Declaration');
+    const safeRejection =
+      verificationStatus === 'rejected' && typeof (kyc as any).rejectionReason === 'string'
+        ? (kyc as any).rejectionReason.trim().slice(0, 300) || 'Verification rejected. Please review and resubmit.'
+        : null;
+    const maskedIdLabel = kyc.identityDocumentType
+      ? `${String(kyc.identityDocumentType).replace(/_/g, ' ')} submitted`
+      : null;
+
     return {
       profile: companion,
       completedModules,
@@ -259,6 +303,69 @@ export class ProgressEngineService {
       hasStarted: completedModules.length > 0,
       termsAccepted: companion?.termsAccepted ?? false,
       termsAcceptedAt: companion?.termsAcceptedAt?.toISOString() ?? null,
+      kycSummary: {
+        overallStatus,
+        isSandbox,
+        rejectionReason: safeRejection,
+        submittedAt: (kyc as any).submittedAt?.toISOString?.() ?? null,
+        approvedAt: (kyc as any).approvedAt?.toISOString?.() ?? null,
+        rejectedAt: (kyc as any).rejectedAt?.toISOString?.() ?? null,
+        payoutReady: bankVerified,
+        remainingSteps,
+        steps: {
+          identity: {
+            status: kycApproved && aadhaarKycDone
+              ? 'verified'
+              : verificationStatus === 'rejected'
+                ? 'rejected'
+                : aadhaarKycDone
+                  ? 'submitted'
+                  : 'not_started',
+            documentType: kyc.identityDocumentType || null,
+            maskedValue: maskedIdLabel,
+            label: kycApproved && aadhaarKycDone
+              ? 'Verified'
+              : verificationStatus === 'rejected'
+                ? 'Action required'
+                : aadhaarKycDone
+                  ? 'Submitted'
+                  : 'Not started',
+          },
+          selfie: {
+            status: kycApproved && liveSelfieSaved
+              ? 'verified'
+              : liveSelfieSaved
+                ? 'submitted'
+                : 'not_started',
+            hasLiveness: livenessSubmitted,
+            label: kycApproved && liveSelfieSaved
+              ? 'Verified'
+              : liveSelfieSaved
+                ? (livenessSubmitted ? 'Liveness submitted' : 'Selfie received')
+                : 'Not started',
+          },
+          pan: {
+            status: kycApproved && kyc.maskedPan
+              ? 'verified'
+              : kyc.maskedPan
+                ? 'submitted'
+                : 'not_started',
+            maskedValue: kyc.maskedPan || null,
+            label: kyc.maskedPan ? (kycApproved ? 'Verified' : 'Submitted') : 'Not provided',
+          },
+          bank: {
+            status: bankVerified ? 'verified' : kyc.maskedBankAccount ? 'pending' : 'not_started',
+            bankName: kyc.bankName || null,
+            maskedValue: kyc.maskedBankAccount || null,
+            label: bankVerified ? 'Verified for payouts' : kyc.maskedBankAccount ? 'Pending verification' : 'Not linked',
+          },
+          upi: {
+            status: kyc.maskedUpi ? 'submitted' : 'not_started',
+            maskedValue: kyc.maskedUpi || null,
+            label: kyc.maskedUpi ? 'Linked (masked)' : 'Not linked (optional)',
+          },
+        },
+      },
     };
   }
 }

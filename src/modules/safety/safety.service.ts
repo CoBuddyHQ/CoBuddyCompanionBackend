@@ -169,6 +169,22 @@ export class SafetyService {
       where: { companionId, id: sosId },
       data: { resolvedAt: new Date(), resolvedBy: 'companion' },
     });
+    const adminUrl = (process.env.ADMIN_API_URL || '').replace(/\/+$/, '');
+    const internalSecret = process.env.INTERNAL_SERVICE_SECRET;
+    if (adminUrl && internalSecret) {
+      const alertRef = `SOS-COMP-${sosId.slice(0, 8).toUpperCase()}`;
+      void fetch(`${adminUrl}/api/internal/sos/sync`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-internal-service-key': internalSecret },
+        body: JSON.stringify({
+          alertRef,
+          userId: companionId,
+          userType: 'COMPANION',
+          status: 'RESOLVED_FALSE_ALARM',
+        }),
+        signal: AbortSignal.timeout(5000),
+      }).catch(() => {});
+    }
     return { message: 'SOS resolved. Stay safe!' };
   }
 

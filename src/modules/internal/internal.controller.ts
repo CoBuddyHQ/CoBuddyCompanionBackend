@@ -88,13 +88,35 @@ export class InternalController {
 
   @Post('sessions/:bookingId/extend')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Internal S2S extension of a session by booking ID' })
+  @ApiOperation({ summary: 'Legacy unverified session extension endpoint (disabled)' })
   @ApiHeader({ name: 'X-Internal-Service-Key', required: true })
   async extendSession(
     @Param('bookingId') bookingId: string,
     @Body() body: { extraMinutes: number },
   ) {
     return this.internalService.extendSessionByBooking(bookingId, body?.extraMinutes || 30);
+  }
+
+  @Post('sessions/:bookingId/extensions/notify')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Internal S2S notification of session extension request lifecycle event' })
+  @ApiHeader({ name: 'X-Internal-Service-Key', required: true })
+  async notifySessionExtension(
+    @Param('bookingId') bookingId: string,
+    @Body() body: any,
+  ) {
+    return this.internalService.notifySessionExtension(bookingId, body);
+  }
+
+  @Post('sessions/:bookingId/extensions/apply-paid')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Internal S2S apply verified paid session extension atomically & idempotently' })
+  @ApiHeader({ name: 'X-Internal-Service-Key', required: true })
+  async applyPaidSessionExtension(
+    @Param('bookingId') bookingId: string,
+    @Body() body: any,
+  ) {
+    return this.internalService.applyPaidSessionExtension(bookingId, body);
   }
 
   @Post('sessions/:bookingId/tip')

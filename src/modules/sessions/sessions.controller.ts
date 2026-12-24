@@ -210,13 +210,36 @@ export class SessionsController {
   /** POST /companion/sessions/:sessionId/extend/confirm — Endpoints.SESSIONS.EXTEND_CONFIRM */
   @Post(':sessionId/extend/confirm')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Confirm session extension after customer approval' })
+  @ApiOperation({ summary: 'Legacy direct extension confirmation (disabled)' })
   confirmExtension(
     @CurrentCompanion() c: JwtPayload,
     @Param('sessionId') sessionId: string,
     @Body() dto: ExtendSessionDto,
   ) {
     return this.sessionsService.confirmExtension(c.sub, sessionId, dto.extraMinutes);
+  }
+
+  /** GET /companion/sessions/:sessionId/extensions */
+  @Get(':sessionId/extensions')
+  @ApiOperation({ summary: 'List extension requests and authoritative session clock for recovery' })
+  listExtensions(
+    @CurrentCompanion() c: JwtPayload,
+    @Param('sessionId') sessionId: string,
+  ) {
+    return this.sessionsService.listExtensions(c.sub, sessionId);
+  }
+
+  /** POST /companion/sessions/:sessionId/extensions/:extId/respond */
+  @Post(':sessionId/extensions/:extId/respond')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Accept or decline an incoming customer session extension request' })
+  respondToExtension(
+    @CurrentCompanion() c: JwtPayload,
+    @Param('sessionId') sessionId: string,
+    @Param('extId') extId: string,
+    @Body() body: { action: 'accept' | 'decline'; reason?: string },
+  ) {
+    return this.sessionsService.respondToExtension(c.sub, sessionId, extId, body.action, body.reason);
   }
 
   /** POST /companion/sessions/:sessionId/end-early — Endpoints.SESSIONS.EARLY_END */

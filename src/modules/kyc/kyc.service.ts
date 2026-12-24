@@ -4,6 +4,10 @@ import { Category } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { ProgressEngineService } from './progress-engine.service';
 import { FaceVerificationService } from './face-verification.service';
+import {
+  LivenessSessionService,
+  computeVerifiedAgeEligibility,
+} from './liveness-session.service';
 import { CashfreeSecureIdService } from './cashfree-secure-id.service';
 import { InternalBridgeService } from '../internal/internal-bridge.service';
 import { MasterDataService } from '../master-data/master-data.service';
@@ -30,6 +34,7 @@ export class KycService {
     @Optional() private masterData?: MasterDataService,
     @Optional() private faceVerification?: FaceVerificationService,
     @Optional() private cashfreeSecureId?: CashfreeSecureIdService,
+    @Optional() private livenessSessions?: LivenessSessionService,
   ) {}
 
   // ─── GET /companion/kyc/status ───────────────────────────────────────────────
@@ -947,6 +952,93 @@ export class KycService {
       onboardingStatus: await this.progressEngine.getOnboardingStatus(companionId),
       livenessCheck,
       message: livenessCheck.message,
+    };
+  }
+
+  createLivenessSession(companionId: string, consentAccepted: boolean) {
+    const svc = this.livenessSessions ?? new LivenessSessionService();
+    return svc.createSession(companionId, consentAccepted);
+  }
+
+  async verifyLivenessSession(
+    companionId: string,
+    sessionId: string,
+    nonce: string,
+    consentAccepted: boolean,
+    imageUrl: string,
+  ) {
+    if (consentAccepted !== true) {
+      throw new BadRequestException(
+        'Explicit biometric capture consent is required.',
+      );
+    }
+    const cleanUrl = String(imageUrl || '').trim();
+    if (!cleanUrl) {
+      throw new BadRequestException('A single front-camera selfie image URL is required.');
+    }
+    const svc = this.livenessSessions ?? new LivenessSessionService();
+    const session = svc.consumeSession(companionId, sessionId, nonce);
+
+    await this.prisma.companionKYC.upsert({
+      where: { companionId },
+      update: { selfieImageUrl: cleanUrl, selfieSubmittedAt: new Date() },
+      create: { companionId, selfieImageUrl: cleanUrl, selfieSubmittedAt: new Date() },
+    });
+
+    // DOB age eligibility is computed strictly from verified ID/profile DOB — never visual estimation.
+    const companion = await this.prisma.companion
+      ?.findUnique?.({
+        where: { id: companionId },
+        select: { dateOfBirth: true },
+      })
+      .catch(() => null);
+    const ageCheck = computeVerifiedAgeEligibility(companion?.dateOfBirth ?? null);
+
+    const providerResult = this.faceVerification
+      ? await this.faceVerification.verifyLiveSelfieLiveness(cleanUrl)
+      : {
+          configured: false,
+          provider: 'manual_review',
+          status: 'manual_review' as const,
+          isLive: null,
+          singleFace: null,
+          livenessScore: null,
+          faceTemplateId: null,
+          message:
+            'Automated anti-spoofing provider is not configured. Your selfie is queued for manual review.',
+        };
+
+    // Never approve production KYC from unconfigured/sandbox results.
+    const status =
+      providerResult.status === 'retry_required'
+        ? 'retake_required'
+        : providerResult.status === 'verified' && !session.isSandbox
+          ? 'verified'
+          : 'manual_review_required';
+
+    return {
+      success: true,
+      sessionId: session.sessionId,
+      selfieReceived: true,
+      status,
+      isLive: providerResult.isLive,
+      singleFace: providerResult.singleFace,
+      provider: providerResult.provider,
+      providerConfigured: providerResult.configured,
+      isSandbox: session.isSandbox,
+      sandboxResultOnly: session.isSandbox,
+      kycApproved: false,
+      challengesIssued: session.challenges,
+      ageCheck,
+      onboardingStatus: await this.progressEngine.getOnboardingStatus(companionId),
+      livenessCheck: {
+        ...providerResult,
+        status,
+      },
+      message:
+        session.isSandbox && providerResult.status === 'verified'
+          ? 'Sandbox liveness check completed (not valid for production KYC approval).'
+          : providerResult.message,
     };
   }
 
