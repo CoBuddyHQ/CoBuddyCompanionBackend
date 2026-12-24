@@ -1,4 +1,4 @@
-# CoBuddy Companion Backend — Enterprise NestJS Service
+﻿# CoBuddy Companion Backend — Enterprise NestJS Service
 
 [![NestJS Version](https://img.shields.io/badge/NestJS-11.0.0-E0234E?style=flat-square&logo=nestjs)](https://nestjs.com/)
 [![Prisma ORM](https://img.shields.io/badge/Prisma-7.9.1-2D3748?style=flat-square&logo=prisma)](https://www.prisma.io/)
@@ -415,24 +415,28 @@ npm run lint
 
 ---
 
-## 19. December 24, 2026 (Local / Unpushed) — Maps Proxy, Privacy Fix & Throttled Live Location
+## 19. December 25, 2026 (Batch 6 Deployed) — Maps Privacy/Routing, Liveness, Extension Sync & KYC Summary
+
+* **Deployed**: Merge `558fb6c`, Azure deploy `51645418643` (**success**, `/health` HTTP `200`). Published APKs: [Companion v1.0.107](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.107) (run `51645487797`, ARM64 `47.42 MB` / x86_64 `51.76 MB` / Universal `135.34 MB`) · [Customer v1.0.53](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.53) (run `51645620786`, ARM64 `45.29 MB` / x86_64 `49.80 MB` / Universal `131.40 MB`).
+
+### Maps Proxy, Privacy Fix & Throttled Live Location
 
 * **Discovery Privacy Fix (`internal.service.ts`)**: Removed exact `serviceCenter.{latitude,longitude}` leak from public/discovery payloads (`serviceCenter: null`, returning only `serviceAreaLabel` + `distanceKm`).
 * **Maps Proxy (`src/modules/maps/`)**: Added `/api/v1/companion/maps/*` mirror (Places New, Geocoding v4, Routes v2, caching, daily demo quota guard, prod demo block).
 * **Live GPS Security & Sync (`session.gateway.ts`, `sessions.service.ts`, `safety.service.ts`)**: Enforced accuracy (`0–5000m`), consent revocation stop, monotonic timestamps, **2s per-session throttle**, best-effort S2S relay to Customer booking room (zero Google calls per GPS tick), and Admin S2S sync on `resolveSOS()`.
-* **Verification**: Jest **4/4 suites (12/12 tests) PASS**, `nest build` **exit 0**. Kept **local / unpushed**.
+* **Verification**: Jest **4/4 suites (12/12 tests) PASS**, `nest build` **exit 0**. Released to `main` (Batch 6).
 
 
 ---
 
-## 19. December 24, 2026 (Local / Unpushed) — Server-Bound Active Liveness Nonce, Consent & Verified-ID Age Check
+## 19. December 24, 2026 (Released) — Server-Bound Active Liveness Nonce, Consent & Verified-ID Age Check
 
 * **Liveness Sessions (`src/modules/kyc/liveness-session.service.ts`, `kyc.controller.ts`, `kyc.service.ts`, `dto/kyc.dto.ts`)**: Added `POST /companion/kyc/liveness/session` and `POST /companion/kyc/liveness/verify` binding each single front-camera selfie attempt to explicit consent, CSPRNG single-use nonce, 5-min expiry, authenticated companion ID, randomized challenge sequence, `FaceVerificationService`, strict sandbox isolation (`sandboxResultOnly`), and 18+ age eligibility strictly from verified ID/profile DOB.
-* **Verification**: Jest **7/7 KYC suites (46/46 tests) PASS**; `nest build` exit `0`; secret scan **0 hits**. Kept **local / unpushed**.
+* **Verification**: Jest **7/7 KYC suites (46/46 tests) PASS**; `nest build` exit `0`; secret scan **0 hits**. Released to `main` (Batch 6).
 
 ### Authoritative Session Extension Lifecycle & Cross-App Timer Sync
 
-- **Root Cause Fixed (Local, Pending Push/Release)**: Removed direct unverified `extendSession` bypasses and immediate local timer increments on both mobile apps. Fixed Customer `sessionClock.ts` double-counting `extensionMinutes` when `endsAt` is present.
+- **Root Cause Fixed (Released Dec 25, 2026)**: Removed direct unverified `extendSession` bypasses and immediate local timer increments on both mobile apps. Fixed Customer `sessionClock.ts` double-counting `extensionMinutes` when `endsAt` is present.
 - **Approval + Payment-Gated Flow**: Customer requests quote (`POST /sessions/:id/extensions/quote`) → creates `PENDING` extension (`POST /sessions/:id/extensions`, timer unchanged) → Companion receives real-time `session:extension_requested` modal/notification with **Accept / Decline** + expiry countdown → Customer pays via verified **Razorpay Checkout** (`EXT:<extId>`) or isolated **CoBuddy Credits** bucket → Only upon verified settlement does one authoritative server `endsAt` timestamp update and broadcast (`session:updated` + `serverTime`) to Customer, Companion, and Admin (`EXTENDED` with updated `endTime`, `durationMins`, and amounts).
 - **Clock-Skew Sync & Recovery**: Both apps compute remaining time from `endsAt` + `serverTime` offset, recover open requests on `AppState` resume/reconnect/polling, and auto-expire open requests when a session ends or cancels.
 
