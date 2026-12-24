@@ -45,7 +45,7 @@
     "@types/compression": "^1.8.1",
     "@types/multer": "^2.2.0",
     "@types/pg": "^8.20.0",
-    "axios": "^1.18.1",
+    "axios": "^1.23.0",
     "bcrypt": "^6.0.0",
     "bullmq": "^5.79.2",
     "class-transformer": "^0.5.1",
@@ -94,6 +94,7 @@
     "typescript-eslint": "^8.20.0"
   },
   "overrides": {
+    "mysql2": "3.27.0",
     "multer": "^2.5.0",
     "js-yaml@^5.0.0": "5.4.3",
     "uuid": "^14.0.1",
