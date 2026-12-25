@@ -197,6 +197,24 @@ export class EarningsService {
     const dummyBalanceEnabled = Boolean(
       readiness.dummyBalanceEnabled && process.env.NODE_ENV !== 'production',
     );
+    const bankSandboxVerified = Boolean(
+      bankMeta?.sandboxVerified === true ||
+        (bankMeta?.isSandbox && bankMeta?.accountStatus === 'VALID' && bankMeta?.status !== 'name_mismatch'),
+    );
+    const bankVerificationStatus:
+      | 'verified'
+      | 'sandbox_verified'
+      | 'name_mismatch'
+      | 'failed'
+      | 'pending' = kyc?.bankVerified
+      ? 'verified'
+      : bankMeta?.status === 'name_mismatch'
+        ? 'name_mismatch'
+        : bankMeta?.status === 'failed'
+          ? 'failed'
+          : bankSandboxVerified
+            ? 'sandbox_verified'
+            : 'pending';
     return {
       mode: readiness.mode,
       isTestMode: readiness.isTestMode,
@@ -206,7 +224,10 @@ export class EarningsService {
       dummyBalanceEnabled,
       dummyAvailableBalance: dummyBalanceEnabled ? 5000 : 0,
       bankVerified: Boolean(kyc?.bankVerified),
-      bankSandboxVerified: Boolean(bankMeta?.isSandbox && bankMeta?.accountStatus === 'VALID'),
+      bankSandboxVerified,
+      bankVerificationStatus,
+      bankNameMatchResult: bankMeta?.nameMatchResult ?? null,
+      bankCheckedAt: bankMeta?.checkedAt ?? null,
       upiVerified: Boolean(upiMeta?.verified === true && upiMeta?.isSandbox === false),
       upiSandboxVerified: Boolean(upiMeta?.sandboxVerified === true),
       bankFundAccountLinked: Boolean(kyc?.razorpayFundAccountId),
@@ -324,7 +345,14 @@ export class EarningsService {
         readiness?.configured && fundAccountId && (destinationVerified || isTestMode),
       );
 
-      if (isProduction && (!hasRazorpayX || !destinationVerified)) {
+      // Block withdrawal in ALL environments unless destination is verified (or isolated non-prod dummy balance test).
+      if (!destinationVerified && !useDummyBalance) {
+        throw new BadRequestException(
+          `Your ${method === 'upi' ? 'UPI ID' : 'bank account'} is not verified yet. Complete ${method === 'upi' ? 'UPI' : 'Cashfree bank'} verification before requesting a withdrawal.`,
+        );
+      }
+
+      if (isProduction && !hasRazorpayX) {
         throw new BadRequestException(
           `A verified ${method === 'upi' ? 'UPI ID' : 'bank account'} payout destination is required.`,
         );

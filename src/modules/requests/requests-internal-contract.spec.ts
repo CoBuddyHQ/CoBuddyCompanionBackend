@@ -23,7 +23,18 @@ describe('RequestsService internal booking contract', () => {
   const fixture = (overrides: Record<string, unknown> = {}) => {
     const prisma = {
       bookingRequest: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(null) },
-      companion: { findFirst: jest.fn().mockResolvedValue({ id: 'companion-1', hourlyRate: 1200 }) },
+      companion: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'companion-1',
+          accountStatus: 'active',
+          verificationStatus: 'approved',
+          isOnline: true,
+          isAvailable: true,
+          lastActiveAt: new Date(),
+          vacationMode: { enabled: false },
+          hourlyRate: 1200,
+        }),
+      },
       session: { findFirst: jest.fn().mockResolvedValue(null) },
       $transaction: jest.fn(),
     };
@@ -48,6 +59,34 @@ describe('RequestsService internal booking contract', () => {
       proposedStart: pastStart.toISOString(),
       proposedEnd: new Date(pastStart.getTime() + 60 * 60 * 1000).toISOString(),
     } as any)).rejects.toBeInstanceOf(BadRequestException);
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('rejects a new booking when the companion is offline or heartbeat expired (>=30 min)', async () => {
+    const { prisma, service, input } = fixture();
+    prisma.companion.findFirst.mockResolvedValue({
+      id: 'companion-1',
+      accountStatus: 'active',
+      verificationStatus: 'approved',
+      isOnline: false,
+      isAvailable: false,
+      lastActiveAt: new Date(),
+      vacationMode: { enabled: false },
+      hourlyRate: 1200,
+    });
+    await expect(service.createInternalRequest(input as any)).rejects.toBeInstanceOf(ConflictException);
+
+    prisma.companion.findFirst.mockResolvedValue({
+      id: 'companion-1',
+      accountStatus: 'active',
+      verificationStatus: 'approved',
+      isOnline: true,
+      isAvailable: true,
+      lastActiveAt: new Date(Date.now() - 30 * 60 * 1000),
+      vacationMode: { enabled: false },
+      hourlyRate: 1200,
+    });
+    await expect(service.createInternalRequest(input as any)).rejects.toBeInstanceOf(ConflictException);
     expect(prisma.$transaction).not.toHaveBeenCalled();
   });
 

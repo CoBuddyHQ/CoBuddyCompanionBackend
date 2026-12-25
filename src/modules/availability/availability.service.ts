@@ -1,9 +1,210 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { Cron } from '@nestjs/schedule';
 import { PrismaService } from '../../prisma/prisma.service';
+import {
+  PRESENCE_TIMEOUT_MS,
+  getCompanionUnavailableReason,
+  getPresenceCutoff,
+  isCompanionCurrentlyOnline,
+} from './presence.util';
 
 @Injectable()
 export class AvailabilityService {
+  private readonly logger = new Logger(AvailabilityService.name);
+  private expirySweepRunning = false;
+
   constructor(private prisma: PrismaService) {}
+
+  private async broadcastPresenceChange(
+    companionId: string,
+    isOnline: boolean,
+    reason: string | null,
+    lastActiveAt: Date | null,
+  ) {
+    const adminUrl = (process.env.ADMIN_API_URL || '').replace(/\/+$/, '');
+    const internalSecret = process.env.INTERNAL_SERVICE_SECRET;
+    if (adminUrl && internalSecret) {
+      void fetch(`${adminUrl}/api/internal/companions/sync`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-internal-service-key': internalSecret,
+        },
+        body: JSON.stringify({
+          companionId,
+          isOnline,
+          isAvailable: isOnline,
+          presenceReason: reason,
+          lastActiveAt: lastActiveAt?.toISOString() ?? null,
+        }),
+        signal: AbortSignal.timeout(5000),
+      }).catch(() => {});
+    }
+  }
+
+  /**
+   * Authoritative 30-minute presence expiry sweep (runs every 5 min).
+   * Never relies on Android background timers.
+   */
+  @Cron('*/5 * * * *')
+  async expireStalePresences(now: Date = new Date()): Promise<number> {
+    if (this.expirySweepRunning) return 0;
+    this.expirySweepRunning = true;
+    try {
+      const cutoff = getPresenceCutoff(now);
+      const stale = await this.prisma.companion.findMany({
+        where: {
+          OR: [{ isOnline: true }, { isAvailable: true }],
+          AND: [
+            {
+              OR: [
+                { lastActiveAt: null },
+                { lastActiveAt: { lte: cutoff } },
+              ],
+            },
+          ],
+        },
+        select: { id: true, lastActiveAt: true },
+        take: 500,
+      });
+      if (stale.length === 0) return 0;
+      const ids = stale.map((c) => c.id);
+      await this.prisma.companion.updateMany({
+        where: { id: { in: ids } },
+        data: { isOnline: false, isAvailable: false },
+      });
+      this.logger.log(`Auto-expired ${ids.length} stale Companion presence(s) (>30m inactive).`);
+      for (const c of stale) {
+        void this.broadcastPresenceChange(c.id, false, 'stale_heartbeat', c.lastActiveAt ?? null);
+      }
+      return ids.length;
+    } catch {
+      this.logger.warn('Stale presence expiry sweep failed; will retry on next interval.');
+      return 0;
+    } finally {
+      this.expirySweepRunning = false;
+    }
+  }
+
+  async getPresence(companionId: string, now: Date = new Date()) {
+    const companion = await this.prisma.companion.findUnique({
+      where: { id: companionId },
+      select: {
+        id: true,
+        accountStatus: true,
+        verificationStatus: true,
+        isOnline: true,
+        isAvailable: true,
+        lastActiveAt: true,
+        vacationMode: { select: { enabled: true } },
+      },
+    });
+    if (!companion) throw new NotFoundException('Companion not found');
+
+    const reason = getCompanionUnavailableReason(companion, now);
+    const effectivelyOnline = reason === null;
+    if (reason === 'stale_heartbeat' && (companion.isOnline || companion.isAvailable)) {
+      await this.prisma.companion.update({
+        where: { id: companionId },
+        data: { isOnline: false, isAvailable: false },
+      });
+      void this.broadcastPresenceChange(companionId, false, 'stale_heartbeat', companion.lastActiveAt ?? null);
+    }
+
+    const lastActiveAt = companion.lastActiveAt ?? null;
+    const expiresAt =
+      effectivelyOnline && lastActiveAt
+        ? new Date(lastActiveAt.getTime() + PRESENCE_TIMEOUT_MS).toISOString()
+        : null;
+    return {
+      isOnline: effectivelyOnline,
+      isAvailable: effectivelyOnline,
+      isEffectivelyOnline: effectivelyOnline,
+      manualOffline: !companion.isOnline && !companion.vacationMode?.enabled && reason === 'offline',
+      vacationModeEnabled: Boolean(companion.vacationMode?.enabled),
+      lastActiveAt: lastActiveAt?.toISOString() ?? null,
+      expiresAt,
+      timeoutMinutes: Math.round(PRESENCE_TIMEOUT_MS / 60_000),
+      canGoOnline: !companion.vacationMode?.enabled && companion.accountStatus === 'active',
+      reason,
+    };
+  }
+
+  /**
+   * Authenticated foreground heartbeat (every 2-5 minutes).
+   * Strictly refuses to override manual Offline or Vacation Mode.
+   */
+  async heartbeat(companionId: string, now: Date = new Date()) {
+    const companion = await this.prisma.companion.findUnique({
+      where: { id: companionId },
+      select: {
+        id: true,
+        accountStatus: true,
+        verificationStatus: true,
+        isOnline: true,
+        isAvailable: true,
+        lastActiveAt: true,
+        vacationMode: { select: { enabled: true } },
+      },
+    });
+    if (!companion) throw new NotFoundException('Companion not found');
+
+    if (companion.vacationMode?.enabled) {
+      return {
+        updated: false,
+        isOnline: false,
+        isAvailable: false,
+        vacationModeEnabled: true,
+        lastActiveAt: companion.lastActiveAt?.toISOString() ?? null,
+        expiresAt: null,
+        reason: 'vacation_mode',
+      };
+    }
+
+    if (!companion.isOnline || !companion.isAvailable) {
+      return {
+        updated: false,
+        isOnline: false,
+        isAvailable: false,
+        vacationModeEnabled: false,
+        lastActiveAt: companion.lastActiveAt?.toISOString() ?? null,
+        expiresAt: null,
+        reason: 'offline',
+      };
+    }
+
+    // Do NOT revive an already-expired session via background-delayed heartbeat past 30 min.
+    if (!isCompanionCurrentlyOnline(companion, now)) {
+      await this.prisma.companion.update({
+        where: { id: companionId },
+        data: { isOnline: false, isAvailable: false },
+      });
+      void this.broadcastPresenceChange(companionId, false, 'stale_heartbeat', companion.lastActiveAt ?? null);
+      return {
+        updated: false,
+        isOnline: false,
+        isAvailable: false,
+        vacationModeEnabled: false,
+        lastActiveAt: companion.lastActiveAt?.toISOString() ?? null,
+        expiresAt: null,
+        reason: 'stale_heartbeat',
+      };
+    }
+
+    await this.prisma.companion.update({
+      where: { id: companionId },
+      data: { lastActiveAt: now },
+    });
+    return {
+      updated: true,
+      isOnline: true,
+      isAvailable: true,
+      vacationModeEnabled: false,
+      lastActiveAt: now.toISOString(),
+      expiresAt: new Date(now.getTime() + PRESENCE_TIMEOUT_MS).toISOString(),
+      reason: null,
+    };
+  }
 
   // ── GET /companion/availability — Endpoints.AVAILABILITY.GET ──────────────────
   async getAvailability(companionId: string) {
@@ -67,15 +268,32 @@ export class AvailabilityService {
   // ── PUT /companion/availability/live — Endpoints.AVAILABILITY.SET_LIVE ────────
   async setLiveAvailable(companionId: string, isAvailable: boolean) {
     const nextLive = Boolean(isAvailable);
+    if (nextLive) {
+      const vac = await this.prisma.vacationMode?.findUnique?.({
+        where: { companionId },
+        select: { enabled: true },
+      }).catch(() => null);
+      if (vac?.enabled) {
+        throw new BadRequestException('Disable Vacation Mode before going online.');
+      }
+    }
+    const now = new Date();
     await this.prisma.companion.update({
       where: { id: companionId },
       data: {
         isAvailable: nextLive,
         isOnline: nextLive,
-        ...(nextLive ? { lastActiveAt: new Date() } : {}),
+        ...(nextLive ? { lastActiveAt: now } : {}),
       },
     });
-    return { success: true, isAvailable: nextLive, isOnline: nextLive };
+    void this.broadcastPresenceChange(companionId, nextLive, nextLive ? null : 'offline', nextLive ? now : null);
+    return {
+      success: true,
+      isAvailable: nextLive,
+      isOnline: nextLive,
+      lastActiveAt: nextLive ? now.toISOString() : null,
+      expiresAt: nextLive ? new Date(now.getTime() + PRESENCE_TIMEOUT_MS).toISOString() : null,
+    };
   }
 
   // ── PUT /companion/availability/vacation — Endpoints.AVAILABILITY.VACATION ──────
@@ -87,6 +305,7 @@ export class AvailabilityService {
     });
     if (dto.enabled) {
       await this.prisma.companion.update({ where: { id: companionId }, data: { isAvailable: false, isOnline: false } });
+      void this.broadcastPresenceChange(companionId, false, 'vacation_mode', null);
     }
     return mode;
   }

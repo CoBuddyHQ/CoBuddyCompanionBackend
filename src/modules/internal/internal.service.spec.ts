@@ -58,6 +58,7 @@ describe('InternalService public profile contract', () => {
       totalSessions: 3,
       isAvailable: true,
       isOnline: true,
+      lastActiveAt: new Date(),
       weeklySchedules: [],
       serviceAreas: [{ id: 'sa-1', area: 'Bandra', city: 'Mumbai' }],
       categories: [{ category: 'events' }, { category: 'bookstore' }],
@@ -163,7 +164,8 @@ describe('InternalService public profile contract', () => {
       totalReviews: 1,
       totalSessions: 1,
       isAvailable: true,
-      isOnline: false,
+      isOnline: true,
+      lastActiveAt: new Date(),
       weeklySchedules: [],
       serviceAreas: [],
       categories: [],
@@ -173,6 +175,32 @@ describe('InternalService public profile contract', () => {
 
     expect(publicProfile.isAvailable).toBe(true);
     expect(publicProfile.isOnline).toBe(true);
+  });
+
+  it('marks companion offline when lastActiveAt is missing or >= 30 minutes ago', () => {
+    const service = new InternalService({} as any, {} as any);
+    const stale = (service as any).sanitizeCompanionPublic({
+      id: 'companion-stale',
+      displayName: 'Stale Companion',
+      hourlyRate: 749,
+      city: 'Mumbai',
+      rating: 5,
+      totalReviews: 1,
+      totalSessions: 1,
+      isAvailable: true,
+      isOnline: true,
+      lastActiveAt: new Date(Date.now() - 30 * 60 * 1000),
+      weeklySchedules: [],
+      serviceAreas: [],
+      categories: [],
+      languages: [],
+      galleryPhotos: [],
+    });
+
+    expect(stale.isAvailable).toBe(false);
+    expect(stale.isOnline).toBe(false);
+    expect(stale.isBookable).toBe(false);
+    expect(stale.unavailableReason).toBe('stale_heartbeat');
   });
 
 });

@@ -19,6 +19,21 @@ export class AvailabilityController {
     return this.availabilityService.getAvailability(c.sub);
   }
 
+  /** GET /companion/availability/presence */
+  @Get('presence')
+  @ApiOperation({ summary: 'Get authoritative server online/offline presence status' })
+  getPresence(@CurrentCompanion() c: JwtPayload) {
+    return this.availabilityService.getPresence(c.sub);
+  }
+
+  /** POST /companion/availability/heartbeat */
+  @Post('heartbeat')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Refresh foreground online presence heartbeat (30-min server policy)' })
+  heartbeat(@CurrentCompanion() c: JwtPayload) {
+    return this.availabilityService.heartbeat(c.sub);
+  }
+
   /** PUT /companion/availability/live */
   @Put('live')
   @ApiOperation({ summary: 'Set live availability' })

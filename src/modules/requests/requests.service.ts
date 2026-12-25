@@ -5,6 +5,10 @@ import { CreateInternalBookingRequestDto, ModifyInternalBookingRequestDto } from
 import { InternalBridgeService } from '../internal/internal-bridge.service';
 import { resolvePublicBookingRef } from '../../common/utils/booking-ref.util';
 import { randomInt } from 'crypto';
+import {
+  getCompanionUnavailableReason,
+  isCompanionCurrentlyOnline,
+} from '../availability/presence.util';
 
 @Injectable()
 export class RequestsService {
@@ -212,6 +216,12 @@ export class RequestsService {
       where: { id: dto.companionId, accountStatus: 'active', verificationStatus: 'approved', profileStatus: 'published' },
       select: {
         id: true,
+        accountStatus: true,
+        verificationStatus: true,
+        isOnline: true,
+        isAvailable: true,
+        lastActiveAt: true,
+        vacationMode: { select: { enabled: true } },
         hourlyRate: true,
         city: true,
         categories: { select: { category: true } },
@@ -220,6 +230,14 @@ export class RequestsService {
     });
     if (!companion) {
       throw new NotFoundException(`Companion with ID ${dto.companionId} is not eligible for a booking`);
+    }
+    if (!isCompanionCurrentlyOnline(companion)) {
+      const reason = getCompanionUnavailableReason(companion);
+      throw new ConflictException(
+        reason === 'vacation_mode'
+          ? 'Companion is currently on vacation and unavailable for new bookings.'
+          : 'Companion currently unavailable for new bookings.',
+      );
     }
     const hourlyRate = companion.hourlyRate === null ? 0 : Number(companion.hourlyRate);
     if (!Number.isFinite(hourlyRate) || hourlyRate <= 0) {

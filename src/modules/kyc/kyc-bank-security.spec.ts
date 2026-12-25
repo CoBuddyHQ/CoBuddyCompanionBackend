@@ -45,22 +45,90 @@ describe('KycService.verifyBank security & Cashfree BAV V2 guards', () => {
     expect(prisma.companionKYC.update).not.toHaveBeenCalled();
   });
 
-  it('allows bank verification only in non-production sandbox mode when Cashfree is not configured', async () => {
+  it('keeps bankVerified=false even in non-production simulated sandbox mode (sets sandboxVerified only)', async () => {
     process.env.NODE_ENV = 'development';
     process.env.ALLOW_SIMULATED_PAYMENTS = 'true';
     const prisma = {
-      companionKYC: { update: jest.fn().mockResolvedValue({ bankVerified: true }) },
+      companionKYC: {
+        findUnique: jest.fn().mockResolvedValue({ declarationConsents: {} }),
+        update: jest.fn().mockResolvedValue({ bankVerified: false }),
+      },
       moduleCompletion: { create: jest.fn().mockResolvedValue({}) },
     };
     const progressEngine = { getOnboardingStatus: jest.fn().mockResolvedValue({ pct: 100 }) };
     const service = new KycService(prisma as any, progressEngine as any);
 
     const res = await service.verifyBank('comp-1', {} as any);
-    expect(res).toMatchObject({ success: true, bankVerified: true });
-    expect(prisma.companionKYC.update).toHaveBeenCalledWith({
-      where: { companionId: 'comp-1' },
-      data: { bankVerified: true },
+    expect(res).toMatchObject({
+      success: true,
+      isSandbox: true,
+      bankVerified: false,
+      sandboxVerified: true,
+      verificationStatus: 'sandbox_verified',
     });
+    expect(prisma.companionKYC.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { companionId: 'comp-1' },
+        data: expect.objectContaining({ bankVerified: false }),
+      }),
+    );
+  });
+
+  it('rejects LIVE bank verification when Cashfree reports owner name NO_MATCH', async () => {
+    process.env.CASHFREE_SECURE_ID_CLIENT_ID = 'prod_client_id';
+    process.env.CASHFREE_SECURE_ID_CLIENT_SECRET = 'prod_client_secret';
+    process.env.CASHFREE_SECURE_ID_BASE_URL = 'https://api.cashfree.com/verification';
+
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        reference_id: 101,
+        account_status: 'VALID',
+        account_status_code: 'ACCOUNT_IS_VALID',
+        name_at_bank: 'DIFFERENT PERSON',
+        name_match_score: '12.00',
+        name_match_result: 'NO_MATCH',
+        bank_name: 'HDFC BANK',
+      }),
+    }) as any;
+
+    const prisma = {
+      companion: { findUnique: jest.fn().mockResolvedValue({ displayName: 'Test Holder', phone: '9999999999' }) },
+      companionKYC: {
+        findUnique: jest.fn().mockResolvedValue({
+          bankHolderName: 'Test Holder',
+          bankIfsc: 'HDFC0001234',
+          bankVerified: true,
+          declarationConsents: {},
+        }),
+        upsert: jest.fn().mockResolvedValue({}),
+      },
+      moduleCompletion: { create: jest.fn() },
+    };
+    const progressEngine = { getOnboardingStatus: jest.fn().mockResolvedValue({ pct: 90 }) };
+    const service = new KycService(
+      prisma as any,
+      progressEngine as any,
+      undefined,
+      undefined,
+      undefined,
+      new CashfreeSecureIdService(),
+    );
+
+    const res: any = await service.verifyBank('comp-1', {
+      bankId: 'bank-1234',
+      bankAccount: '12345678901234',
+      ifsc: 'HDFC0001234',
+      name: 'Test Holder',
+    });
+    expect(res).toMatchObject({
+      success: false,
+      bankVerified: false,
+      verificationStatus: 'name_mismatch',
+    });
+    expect(prisma.companionKYC.upsert.mock.calls[0][0].update.bankVerified).toBe(false);
+    expect(prisma.moduleCompletion.create).not.toHaveBeenCalled();
   });
 
   it('keeps bankVerified=false on Cashfree sandbox VALID and never persists raw account number', async () => {

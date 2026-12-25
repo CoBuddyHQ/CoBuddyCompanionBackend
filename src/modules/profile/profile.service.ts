@@ -632,18 +632,29 @@ export class ProfileService {
   // ── PUT /companion/profile/availability ───────────────────────────────────
 
   async toggleAvailability(companionId: string, dto: ToggleAvailabilityDto) {
+    const nextLive = Boolean(dto.isAvailable);
+    if (nextLive) {
+      const vac = await this.prisma.vacationMode?.findUnique?.({
+        where: { companionId },
+        select: { enabled: true },
+      }).catch(() => null);
+      if (vac?.enabled) {
+        throw new BadRequestException('Disable Vacation Mode before going online.');
+      }
+    }
     const companion = await this.prisma.companion.update({
       where: { id: companionId },
       data: {
-        isAvailable: dto.isAvailable,
-        ...(dto.isOnline !== undefined && { isOnline: dto.isOnline }),
-        ...(dto.isAvailable && { lastActiveAt: new Date() }),
+        isAvailable: nextLive,
+        isOnline: nextLive ? true : Boolean(dto.isOnline ?? false) && nextLive,
+        ...(nextLive ? { lastActiveAt: new Date() } : {}),
       },
     });
     return {
       isAvailable: companion.isAvailable,
       isOnline: companion.isOnline,
-      message: dto.isAvailable ? 'You are now available for bookings' : 'You are now unavailable',
+      lastActiveAt: nextLive ? companion.lastActiveAt?.toISOString?.() ?? null : null,
+      message: nextLive ? 'You are now available for bookings' : 'You are now unavailable',
     };
   }
 

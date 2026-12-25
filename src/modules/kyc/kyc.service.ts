@@ -1297,10 +1297,46 @@ export class KycService {
     }
     const rawAcc = cleanedAccount || dto.maskedAccount?.trim() || '';
     const maskedAccount = dto.maskedAccount?.trim() || (rawAcc.length >= 4 ? `••••${rawAcc.slice(-4)}` : rawAcc || '••••');
-    const autoVerifyBank =
+    const existingKyc = await this.prisma.companionKYC.findUnique?.({
+      where: { companionId },
+      select: {
+        bankHolderName: true,
+        bankIfsc: true,
+        bankName: true,
+        maskedBankAccount: true,
+        bankAccountType: true,
+        declarationConsents: true,
+      },
+    }).catch(() => null);
+    const existingConsents =
+      existingKyc?.declarationConsents &&
+      typeof existingKyc.declarationConsents === 'object' &&
+      !Array.isArray(existingKyc.declarationConsents)
+        ? { ...(existingKyc.declarationConsents as Record<string, any>) }
+        : {};
+    // Reset stale bank verification metadata & fund account on ANY bank detail change.
+    delete existingConsents.bankVerification;
+    if (existingConsents.razorpayX && typeof existingConsents.razorpayX === 'object') {
+      const nextRpx = { ...existingConsents.razorpayX };
+      delete nextRpx.bankFundAccountId;
+      existingConsents.razorpayX = nextRpx;
+    }
+
+    const simulateSandboxOnly =
       !this.cashfreeSecureId?.hasCashfreeConfig() &&
       process.env.ALLOW_SIMULATED_PAYMENTS === 'true' &&
       process.env.NODE_ENV !== 'production';
+    if (simulateSandboxOnly) {
+      existingConsents.bankVerification = {
+        provider: 'local_sandbox',
+        environment: 'sandbox',
+        isSandbox: true,
+        sandboxVerified: true,
+        accountStatus: 'SANDBOX_PENDING',
+        status: 'sandbox_verified',
+        checkedAt: new Date().toISOString(),
+      };
+    }
 
     await this.prisma.companionKYC.upsert({
       where: { companionId },
@@ -1310,7 +1346,10 @@ export class KycService {
         bankIfsc: ifsc,
         bankAccountType: dto.accountType ?? 'savings',
         bankName: dto.bankName?.trim() || 'Bank Account',
-        bankVerified: autoVerifyBank,
+        // Strict rule: bankVerified=true ONLY via successful LIVE Cashfree BAV verification.
+        bankVerified: false,
+        razorpayFundAccountId: null,
+        declarationConsents: existingConsents,
       },
       create: {
         companionId,
@@ -1319,18 +1358,22 @@ export class KycService {
         bankIfsc: ifsc,
         bankAccountType: dto.accountType ?? 'savings',
         bankName: dto.bankName?.trim() || 'Bank Account',
-        bankVerified: autoVerifyBank,
+        bankVerified: false,
+        declarationConsents: existingConsents,
       },
     });
-    if (autoVerifyBank) {
-      await this.logCompletion(companionId, 'bank', 'BankDetailsScreen').catch(() => {});
-    }
-    return { success: true, onboardingStatus: await this.progressEngine.getOnboardingStatus(companionId),
+    return {
+      success: true,
+      onboardingStatus: await this.progressEngine.getOnboardingStatus(companionId),
       bankId: `bank-${companionId.slice(-8)}`,
       maskedAccount,
       bankName: dto.bankName?.trim() || 'Bank Account',
-      bankVerified: autoVerifyBank,
-      message: autoVerifyBank ? 'Bank account linked and verified.' : 'Bank account submitted for verification.',
+      bankVerified: false,
+      sandboxVerified: simulateSandboxOnly,
+      verificationStatus: simulateSandboxOnly ? 'sandbox_verified' : 'pending',
+      message: simulateSandboxOnly
+        ? 'Bank account saved (Sandbox mode — not approved for real payouts). Complete verification to proceed.'
+        : 'Bank account saved. Complete Cashfree bank verification before requesting withdrawals.',
     };
   }
 
@@ -1374,11 +1417,27 @@ export class KycService {
         phone: dto?.phone?.trim() || companion?.phone || undefined,
       });
 
+      const normalizedNameMatch = String(result.nameMatchResult || '').toUpperCase();
+      const hasNameMismatch =
+        normalizedNameMatch === 'NO_MATCH' || normalizedNameMatch === 'POOR_PARTIAL_MATCH';
+      const isNameEligible = !hasNameMismatch;
+      const effectiveValid = result.valid && isNameEligible;
+      const verificationStatus: 'verified' | 'sandbox_verified' | 'name_mismatch' | 'failed' =
+        !result.isSandbox && effectiveValid
+          ? 'verified'
+          : result.isSandbox && effectiveValid
+            ? 'sandbox_verified'
+            : hasNameMismatch
+              ? 'name_mismatch'
+              : 'failed';
+
       const consents = (existingKyc?.declarationConsents as Record<string, any>) || {};
       const bankMeta = {
         provider: result.provider,
         environment: result.environment,
         isSandbox: result.isSandbox,
+        status: verificationStatus,
+        sandboxVerified: result.isSandbox && effectiveValid,
         accountStatus: result.accountStatus,
         accountStatusCode: result.accountStatusCode,
         referenceId: result.referenceId,
@@ -1388,11 +1447,13 @@ export class KycService {
         checkedAt: new Date().toISOString(),
       };
 
-      // Strict sandbox isolation: sandbox validation NEVER sets production bankVerified = true.
-      const shouldPromoteBankVerified = !result.isSandbox && result.valid;
+      // Strict isolation: ONLY eligible, successful LIVE Cashfree result with owner-name match sets bankVerified = true.
+      const shouldPromoteBankVerified = !result.isSandbox && effectiveValid;
       const persistedBankVerified = shouldPromoteBankVerified
         ? true
-        : Boolean(existingKyc?.bankVerified && !result.isSandbox);
+        : !result.isSandbox
+          ? false
+          : Boolean(existingKyc?.bankVerified && !result.isSandbox);
 
       const updateData: Record<string, unknown> = {
         declarationConsents: { ...consents, bankVerification: bankMeta },
@@ -1409,6 +1470,8 @@ export class KycService {
       if (shouldPromoteBankVerified) {
         updateData.bankVerified = true;
         if (result.bankName) updateData.bankName = result.bankName;
+      } else if (!result.isSandbox) {
+        updateData.bankVerified = false;
       }
 
       await this.prisma.companionKYC.upsert?.({
@@ -1430,13 +1493,17 @@ export class KycService {
       }
 
       const onboardingStatus = await this.progressEngine.getOnboardingStatus(companionId);
+      const responseMessage = hasNameMismatch
+        ? `Account holder name did not match bank records (${result.nameMatchResult}). Update your name or account details and retry.`
+        : result.message;
       return {
-        success: result.valid,
+        success: effectiveValid,
         provider: result.provider,
         environment: result.environment,
         isSandbox: result.isSandbox,
         bankVerified: persistedBankVerified,
-        sandboxVerified: result.isSandbox && result.valid,
+        sandboxVerified: result.isSandbox && effectiveValid,
+        verificationStatus,
         accountStatus: result.accountStatus,
         accountStatusCode: result.accountStatusCode,
         referenceId: result.referenceId,
@@ -1447,7 +1514,7 @@ export class KycService {
         nameMatchScore: result.nameMatchScore,
         nameMatchResult: result.nameMatchResult,
         onboardingStatus,
-        message: result.message,
+        message: responseMessage,
       };
     }
 
@@ -1460,19 +1527,41 @@ export class KycService {
       );
     }
 
+    const existingSim = await this.prisma.companionKYC.findUnique?.({
+      where: { companionId },
+      select: { declarationConsents: true },
+    }).catch(() => null);
+    const simConsents =
+      existingSim?.declarationConsents &&
+      typeof existingSim.declarationConsents === 'object' &&
+      !Array.isArray(existingSim.declarationConsents)
+        ? { ...(existingSim.declarationConsents as Record<string, any>) }
+        : {};
+    simConsents.bankVerification = {
+      provider: 'local_sandbox',
+      environment: 'sandbox',
+      isSandbox: true,
+      sandboxVerified: true,
+      status: 'sandbox_verified',
+      accountStatus: 'SANDBOX_VALID',
+      checkedAt: new Date().toISOString(),
+    };
     await this.prisma.companionKYC.update({
       where: { companionId },
       data: {
-        bankVerified: true,
+        bankVerified: false,
+        declarationConsents: simConsents,
       },
     });
-    await this.logCompletion(companionId, 'bank', 'BankAccountVerificationScreen');
     const onboardingStatus = await this.progressEngine.getOnboardingStatus(companionId);
     return {
       success: true,
+      isSandbox: true,
       onboardingStatus,
-      bankVerified: true,
-      message: 'Bank account verification confirmed (local sandbox mode).',
+      bankVerified: false,
+      sandboxVerified: true,
+      verificationStatus: 'sandbox_verified',
+      message: 'Sandbox verified (test only — live payouts require real Cashfree LIVE verification).',
     };
   }
 

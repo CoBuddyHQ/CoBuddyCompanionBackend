@@ -4,6 +4,11 @@ import { InternalCompanionQueryDto } from './dto/internal.dto';
 import { NotificationsGateway } from '../notifications/notifications.gateway';
 import { SessionGateway } from '../sessions/session.gateway';
 import { MasterDataService } from '../master-data/master-data.service';
+import {
+  buildActivePresenceWhere,
+  getCompanionUnavailableReason,
+  isCompanionCurrentlyOnline,
+} from '../availability/presence.util';
 import { recordPendingCompanionCallSignal } from '../sessions/call-ice.util';
 import {
   addDaysYmd,
@@ -118,6 +123,9 @@ export class InternalService {
     const limit = Math.min(Math.max(Number(query.limit) || 20, 1), 100);
     const skip = (page - 1) * limit;
 
+    const now = new Date();
+    const andClauses: Record<string, any>[] = [buildActivePresenceWhere(now)];
+
     const whereClause: any = {
       accountStatus: 'active',
       verificationStatus: 'approved',
@@ -131,11 +139,13 @@ export class InternalService {
       whereClause.gender = { equals: query.gender, mode: 'insensitive' };
     }
     if (query.search) {
-      whereClause.OR = [
-        { displayName: { contains: query.search, mode: 'insensitive' } },
-        { tagline: { contains: query.search, mode: 'insensitive' } },
-        { bio: { contains: query.search, mode: 'insensitive' } },
-      ];
+      andClauses.push({
+        OR: [
+          { displayName: { contains: query.search, mode: 'insensitive' } },
+          { tagline: { contains: query.search, mode: 'insensitive' } },
+          { bio: { contains: query.search, mode: 'insensitive' } },
+        ],
+      });
     }
     if (query.minRating && Number(query.minRating) > 0) {
       whereClause.rating = { gte: Number(query.minRating) };
@@ -143,9 +153,8 @@ export class InternalService {
     if (query.maxPrice && Number(query.maxPrice) > 0) {
       whereClause.hourlyRate = { lte: Number(query.maxPrice) };
     }
-    if (query.isOnline === true || query.isOnline === 'true') {
-      whereClause.OR = [{ isOnline: true }, { isAvailable: true }];
-    }
+    // Note: query.isOnline is always enforced authoritatively via buildActivePresenceWhere(now) above.
+    whereClause.AND = andClauses;
     if (query.category) {
       const bundle = await this.masterData?.getBundle?.().catch(() => null);
       const normalized = MasterDataService.resolveCategoryEnum(query.category, bundle?.interests, false);
@@ -768,12 +777,15 @@ export class InternalService {
       ? new Date(c.createdAt).toLocaleDateString('en-US', { month: 'short', year: 'numeric' })
       : null;
 
-    const onlineNow = Boolean(c.isOnline || c.isAvailable);
+    const unavailableReason = getCompanionUnavailableReason(c);
+    const onlineNow = unavailableReason === null;
     const lastActive = onlineNow
       ? 'Online'
-      : c.lastActiveAt
-        ? `Last active ${new Date(c.lastActiveAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}`
-        : null;
+      : unavailableReason === 'vacation_mode'
+        ? 'On Vacation'
+        : c.lastActiveAt
+          ? `Last active ${new Date(c.lastActiveAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}`
+          : 'Offline';
 
     return {
       id: c.id,
@@ -799,8 +811,10 @@ export class InternalService {
           ? Number(c.responseRate)
           : null,
       responseTime: null,
-      isAvailable: Boolean(c.isAvailable),
+      isAvailable: onlineNow,
       isOnline: onlineNow,
+      isBookable: onlineNow,
+      unavailableReason,
       lastActive,
       photoUrl: c.photoUrl || null,
       verificationStatus: c.verificationStatus || null,
