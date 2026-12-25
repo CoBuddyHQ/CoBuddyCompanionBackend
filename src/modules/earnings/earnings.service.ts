@@ -326,10 +326,25 @@ export class EarningsService {
       const razorpayXMeta = consents.razorpayX as Record<string, any> | undefined;
       const fundAccountId =
         method === 'upi' ? razorpayXMeta?.vpaFundAccountId : kyc?.razorpayFundAccountId;
+      const bankMeta = consents.bankVerification as Record<string, any> | undefined;
+      const savedBankLast4 = String(kyc?.maskedBankAccount || '').replace(/\D/g, '').slice(-4);
+      const savedBankIfsc = String(kyc?.bankIfsc || '').trim().toUpperCase();
+      const hasBoundLiveBank =
+        Boolean(kyc?.bankVerified) &&
+        bankMeta?.isSandbox === false &&
+        bankMeta?.verified === true &&
+        bankMeta?.bindingVersion === 'hmac-v1' &&
+        typeof bankMeta?.accountBindingHash === 'string' &&
+        /^[a-f0-9]{64}$/i.test(bankMeta.accountBindingHash) &&
+        (!savedBankLast4 || bankMeta?.destinationLast4 === savedBankLast4) &&
+        (!savedBankIfsc || bankMeta?.ifsc === savedBankIfsc) &&
+        (!bankMeta?.boundFundAccountId || bankMeta.boundFundAccountId === kyc?.razorpayFundAccountId);
       const destinationVerified =
         method === 'upi'
           ? Boolean(upiMeta?.verified === true && upiMeta?.isSandbox === false)
-          : Boolean(kyc?.bankVerified);
+          : isProduction
+            ? hasBoundLiveBank
+            : Boolean(kyc?.bankVerified && (!bankMeta?.isSandbox || !isProduction));
 
       const baseMaskedDest =
         method === 'upi'

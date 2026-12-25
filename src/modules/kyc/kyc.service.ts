@@ -1394,6 +1394,7 @@ export class KycService {
             bankName: true,
             bankVerified: true,
             maskedBankAccount: true,
+            razorpayFundAccountId: true,
             declarationConsents: true,
           },
         }),
@@ -1412,6 +1413,20 @@ export class KycService {
       }
       if (!ifsc) {
         throw new BadRequestException('IFSC code is required to verify your bank account.');
+      }
+      const normalizedAccount = bankAccount.replace(/\s+/g, '');
+      const inputLast4 = normalizedAccount.slice(-4);
+      const savedLast4 = String(existingKyc?.maskedBankAccount || '').replace(/\D/g, '').slice(-4);
+      const savedIfsc = String(existingKyc?.bankIfsc || '').trim().toUpperCase();
+      if (savedLast4 && savedLast4 !== inputLast4) {
+        throw new BadRequestException(
+          'Submitted bank account does not match your saved account ending digits. Save the updated account first before verifying.',
+        );
+      }
+      if (savedIfsc && savedIfsc !== ifsc) {
+        throw new BadRequestException(
+          'Submitted IFSC does not match your saved bank account IFSC. Save the updated bank details first before verifying.',
+        );
       }
 
       const result = await this.cashfreeSecureId.verifyBankAccountSync({
@@ -1442,10 +1457,21 @@ export class KycService {
               ? 'name_mismatch'
               : 'failed';
 
-      // Bind verification result to the exact destination account without storing full account number.
+      // Keyed HMAC-SHA256 fingerprint binds verification strictly to this companion + destination without storing raw account numbers.
+      const hmacSecret = (
+        process.env.BANK_BINDING_SECRET ||
+        process.env.JWT_SECRET ||
+        process.env.INTERNAL_SERVICE_SECRET ||
+        ''
+      ).trim();
+      if (process.env.NODE_ENV === 'production' && !hmacSecret) {
+        throw new BadRequestException(
+          'Server bank-binding secret is not configured. Verification cannot be finalized safely.',
+        );
+      }
       const accountBindingHash = crypto
-        .createHash('sha256')
-        .update(`${bankAccount.replace(/\s+/g, '')}|${ifsc}|${resolvedHolderName.toLowerCase()}`)
+        .createHmac('sha256', hmacSecret || 'dev-bank-binding-secret-only')
+        .update(`${companionId}|${normalizedAccount}|${ifsc}|${resolvedHolderName.trim().toLowerCase()}`)
         .digest('hex');
 
       const consents = (existingKyc?.declarationConsents as Record<string, any>) || {};
@@ -1454,6 +1480,7 @@ export class KycService {
         environment: result.environment,
         isSandbox: result.isSandbox,
         status: verificationStatus,
+        verified: !result.isSandbox && effectiveValid,
         sandboxVerified: result.isSandbox && effectiveValid,
         accountStatus: result.accountStatus,
         accountStatusCode: result.accountStatusCode,
@@ -1461,8 +1488,11 @@ export class KycService {
         bankName: result.bankName,
         nameMatchScore: result.nameMatchScore,
         nameMatchResult: result.nameMatchResult,
+        bindingVersion: 'hmac-v1',
         accountBindingHash,
-        maskedAccount: `••••${bankAccount.slice(-4)}`,
+        destinationLast4: inputLast4,
+        boundFundAccountId: existingKyc?.razorpayFundAccountId ?? null,
+        maskedAccount: `••••${inputLast4}`,
         ifsc,
         checkedAt: new Date().toISOString(),
       };
@@ -1479,7 +1509,7 @@ export class KycService {
         declarationConsents: { ...consents, bankVerification: bankMeta },
       };
       if (!existingKyc?.maskedBankAccount) {
-        updateData.maskedBankAccount = `••••${bankAccount.slice(-4)}`;
+        updateData.maskedBankAccount = `••••${inputLast4}`;
       }
       if (!existingKyc?.bankIfsc) {
         updateData.bankIfsc = ifsc;
@@ -1494,19 +1524,36 @@ export class KycService {
         updateData.bankVerified = false;
       }
 
-      await this.prisma.companionKYC.upsert?.({
-        where: { companionId },
-        update: updateData,
-        create: {
-          companionId,
-          maskedBankAccount: `••••${bankAccount.slice(-4)}`,
-          bankIfsc: ifsc,
-          bankHolderName: dto?.name?.trim() || companion?.displayName || null,
-          bankName: result.bankName ?? 'Bank Account',
-          bankVerified: shouldPromoteBankVerified,
-          declarationConsents: { bankVerification: bankMeta },
-        },
-      });
+      // Atomic CAS update when record already exists so concurrent saveBank() edits invalidate stale verification results.
+      if (existingKyc && typeof this.prisma.companionKYC.updateMany === 'function') {
+        const casRes = await this.prisma.companionKYC.updateMany({
+          where: {
+            companionId,
+            maskedBankAccount: existingKyc.maskedBankAccount ?? null,
+            bankIfsc: existingKyc.bankIfsc ?? null,
+          } as any,
+          data: updateData as any,
+        });
+        if (!casRes.count) {
+          throw new BadRequestException(
+            'Bank details changed while verification was in progress. Please retry verification for the current saved account.',
+          );
+        }
+      } else {
+        await this.prisma.companionKYC.upsert?.({
+          where: { companionId },
+          update: updateData,
+          create: {
+            companionId,
+            maskedBankAccount: `••••${inputLast4}`,
+            bankIfsc: ifsc,
+            bankHolderName: dto?.name?.trim() || companion?.displayName || null,
+            bankName: result.bankName ?? 'Bank Account',
+            bankVerified: shouldPromoteBankVerified,
+            declarationConsents: { bankVerification: bankMeta },
+          },
+        });
+      }
 
       if (shouldPromoteBankVerified) {
         await this.logCompletion(companionId, 'bank', 'BankAccountVerificationScreen');
