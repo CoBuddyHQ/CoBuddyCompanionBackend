@@ -42,6 +42,34 @@ export class SessionsService {
   private reviewSyncRunning = false;
   private readonly lastReconciledStatuses = new Map<string, string>();
   private readonly lastLocationTimestampBySession = new Map<string, number>();
+  private extensionExpiryRunning = false;
+
+  @Cron('* * * * *')
+  async expirePendingExtensions(): Promise<number> {
+    if (this.extensionExpiryRunning || !(this.prisma as any).sessionExtensionRequest?.updateMany) return 0;
+    this.extensionExpiryRunning = true;
+    try {
+      const now = new Date();
+      const res = await (this.prisma as any).sessionExtensionRequest.updateMany({
+        where: {
+          status: 'PENDING',
+          expiresAt: { lte: now },
+        },
+        data: {
+          status: 'EXPIRED',
+          updatedAt: now,
+        },
+      });
+      if (Number(res?.count || 0) > 0) {
+        this.logger.log(`Expired ${res.count} stale pending session extension request(s).`);
+      }
+      return Number(res?.count || 0);
+    } catch {
+      return 0;
+    } finally {
+      this.extensionExpiryRunning = false;
+    }
+  }
 
   constructor(
     private prisma: PrismaService,
@@ -440,12 +468,30 @@ export class SessionsService {
     if (['checked_in', 'active', 'extending'].includes(session.status)) {
       return this.toSessionResponse(session);
     }
+    const nowMs = Date.now();
+    const scheduledStartMs = new Date(session.scheduledStart || 0).getTime();
+    if (Number.isFinite(scheduledStartMs) && scheduledStartMs > 0 && nowMs < scheduledStartMs - 30 * 60 * 1000) {
+      throw new BadRequestException('Check-in opens 30 minutes before the scheduled start time.');
+    }
     this.guardTransition(session.status, 'checked_in');
 
-    const updated = await this.prisma.session.update({
-      where: { id: session.id, status: session.status },
-      data: { status: 'checked_in', checkInTime: new Date() },
-    });
+    const updated = this.prisma.session.updateMany
+      ? await (async () => {
+          const claimed = await this.prisma.session.updateMany({
+            where: { id: session.id, status: { in: ['upcoming', 'pre_arrival'] } },
+            data: { status: 'checked_in', checkInTime: new Date(nowMs) },
+          });
+          if (!claimed.count) {
+            throw new ConflictException('Session status changed before check-in completed (it may have been cancelled).');
+          }
+          return this.prisma.session.findUniqueOrThrow
+            ? this.prisma.session.findUniqueOrThrow({ where: { id: session.id } })
+            : { ...session, status: 'checked_in', checkInTime: new Date(nowMs) };
+        })()
+      : await this.prisma.session.update({
+          where: { id: session.id, status: session.status },
+          data: { status: 'checked_in', checkInTime: new Date(nowMs) },
+        });
     this.logger.log(`Companion ${companionId} checked in to session ${session.id}`);
 
     // Create notification record
@@ -1442,6 +1488,9 @@ export class SessionsService {
     if (dto.consentGranted === false) {
       return this.stopLocationSharing(companionId, sessionId, 'consent_revoked');
     }
+    if (dto.consentGranted !== true) {
+      throw new BadRequestException('Explicit live location sharing consent is required.');
+    }
 
     const latitude = dto.latitude ?? dto.lat;
     const longitude = dto.longitude ?? dto.lng;
@@ -1461,7 +1510,8 @@ export class SessionsService {
       throw new BadRequestException('Invalid location timestamp.');
     }
     const pingMs = pingDate.getTime();
-    const prevMs = this.lastLocationTimestampBySession.get(session.id) ?? 0;
+    const rolePingKey = `${session.id}:companion`;
+    const prevMs = this.lastLocationTimestampBySession.get(rolePingKey) ?? 0;
     if (pingMs <= prevMs) {
       return {
         success: true,
@@ -1504,7 +1554,7 @@ export class SessionsService {
       throw new ServiceUnavailableException('Admin safety map did not confirm the live location update.');
     }
 
-    this.lastLocationTimestampBySession.set(session.id, pingMs);
+    this.lastLocationTimestampBySession.set(rolePingKey, pingMs);
     // Best-effort S2S relay to Customer booking-scoped Socket.IO room (never calls Google APIs)
     const customerApiUrl = (process.env.CUSTOMER_API_URL || '').replace(/\/+$/, '');
     if (customerApiUrl && internalToken) {
