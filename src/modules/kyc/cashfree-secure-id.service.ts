@@ -559,6 +559,24 @@ export class CashfreeSecureIdService {
 
     const env = this.getEnvironment();
     const isSandbox = env === 'sandbox';
+    if (isSandbox) {
+      const defaultDummyAccounts = [
+        '026291800001191',
+        '026291800001192',
+        '026291800001193',
+        '00011020001772',
+      ];
+      const extraDummyAccounts = String(process.env.CASHFREE_SANDBOX_TEST_ACCOUNTS || '')
+        .split(',')
+        .map((v) => v.trim().replace(/\s+/g, ''))
+        .filter((v) => v.length >= 6 && v !== '*');
+      const allowedDummyAccounts = new Set([...defaultDummyAccounts, ...extraDummyAccounts]);
+      if (!allowedDummyAccounts.has(bankAccount)) {
+        throw new BadRequestException(
+          'Cashfree Sandbox only accepts documented dummy test account numbers. Real bank details are blocked in sandbox mode.',
+        );
+      }
+    }
     const data = await this.postJson(
       '/bank-account/sync',
       payload,
@@ -659,6 +677,26 @@ export class CashfreeSecureIdService {
 
     const env = this.getEnvironment();
     const isSandbox = env === 'sandbox';
+    if (isSandbox) {
+      const defaultDummyVpas = [
+        'success@upi',
+        'failure@upi',
+        'test@upi',
+        'success@razorpay',
+        'failure@razorpay',
+        'john@upi',
+      ];
+      const extraDummyVpas = String(process.env.CASHFREE_SANDBOX_TEST_VPAS || '')
+        .split(',')
+        .map((v) => v.trim().toLowerCase())
+        .filter((v) => v.length >= 5 && v !== '*');
+      const allowedDummyVpas = new Set([...defaultDummyVpas, ...extraDummyVpas]);
+      if (!allowedDummyVpas.has(vpa)) {
+        throw new BadRequestException(
+          'Cashfree Sandbox only accepts documented dummy test UPI IDs. Real VPAs are blocked in sandbox mode.',
+        );
+      }
+    }
     const data = await this.postJson(
       '/upi/penny-drop',
       payload,
