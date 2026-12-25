@@ -536,8 +536,14 @@ export class KycService {
 
     const shortId = companionId.replace(/[^a-zA-Z0-9]/g, '').slice(-8) || 'cmp';
     const verificationId = `cb_cmp_${shortId}_${crypto.randomBytes(6).toString('hex')}`;
+    const configuredRedirect = process.env.CASHFREE_DIGILOCKER_REDIRECT_URL?.trim();
+    const publicApiBase = process.env.PUBLIC_API_URL?.trim().replace(/\/+$/, '');
     const redirectUrl =
-      process.env.CASHFREE_DIGILOCKER_REDIRECT_URL?.trim() || 'https://www.cashfree.com';
+      configuredRedirect && !/^https:\/\/www\.cashfree\.com\/?$/i.test(configuredRedirect)
+        ? configuredRedirect
+        : publicApiBase
+          ? `${publicApiBase}/api/v1/companion/kyc/digilocker/return`
+          : configuredRedirect || 'https://www.cashfree.com';
 
     const created = await this.cashfreeSecureId.createDigiLockerUrl(verificationId, redirectUrl, docType);
     const meta = {

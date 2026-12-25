@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { KycController } from './kyc.controller';
+import { DigiLockerReturnController } from './digilocker-return.controller';
 import { KycService } from './kyc.service';
 import { ProgressEngineService } from './progress-engine.service';
 import { FaceVerificationService } from './face-verification.service';
@@ -11,7 +12,7 @@ import { MasterDataModule } from '../master-data/master-data.module';
 
 @Module({ 
   imports: [InternalModule, MasterDataModule],
-  controllers: [KycController], 
+  controllers: [KycController, DigiLockerReturnController], 
   providers: [KycService, ProgressEngineService, FaceVerificationService, LivenessSessionService, CashfreeSecureIdService, IfscLookupService],
   exports: [KycService, ProgressEngineService, FaceVerificationService, LivenessSessionService, CashfreeSecureIdService, IfscLookupService]
 })
