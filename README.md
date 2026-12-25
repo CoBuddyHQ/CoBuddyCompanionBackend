@@ -468,3 +468,11 @@ npm run lint
 
 * **Paired Releases**: [Companion v1.0.120](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.120) (`a3c087a`, run `51738993969` **success**, CI `51738993889` **success**, ARM64 `58.02 MB` / x86_64 `63.29 MB` / Universal `165.65 MB`) · [Customer v1.0.58](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.58) (`f644f1b`, run `51738982281` **success**, ARM64 `56.41 MB` / x86_64 `61.83 MB` / Universal `162.31 MB`).
 * **Changes**: 4-tier capability-based front-camera fallback (CameraX 3-stream → 2-stream → Single YUV `ImageAnalysis` + live mirrored `ImageView` → Direct Camera2 single `ImageReader`), splash light/dark status bar `styles.xml`, welcome/login footer contrast fixes, `401` Sign In redirect.
+
+
+---
+
+## 24. December 25, 2026 (Batch 15) — Keyed HMAC Bank Binding & v1.0.59 / v1.0.121
+
+* **Deployed**: `47ad05f` (run `51742494564` **success**, `/health` HTTP `200`). Upgraded bank binding hash from plain SHA-256 to keyed HMAC-SHA256 (`BANK_BINDING_SECRET`/`JWT_SECRET`, fail-closed in prod), validated saved destination (`last4` + `IFSC`), added atomic `updateMany` CAS guard, and enforced binding + `boundFundAccountId` match at payout time.
+* **Paired Releases**: [Companion v1.0.121](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.121) (`9f09a63`, run `51742608401` **success**, ARM64 `58.02 MB` / x86_64 `63.29 MB` / Universal `165.65 MB`) · [Customer v1.0.59](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.59) (`f2a940d`, run `51742599237` **success**, ARM64 `56.41 MB` / x86_64 `61.83 MB` / Universal `162.31 MB`).
