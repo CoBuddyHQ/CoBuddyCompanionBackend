@@ -476,3 +476,10 @@ npm run lint
 
 * **Deployed**: `47ad05f` (run `51742494564` **success**, `/health` HTTP `200`). Upgraded bank binding hash from plain SHA-256 to keyed HMAC-SHA256 (`BANK_BINDING_SECRET`/`JWT_SECRET`, fail-closed in prod), validated saved destination (`last4` + `IFSC`), added atomic `updateMany` CAS guard, and enforced binding + `boundFundAccountId` match at payout time.
 * **Paired Releases**: [Companion v1.0.121](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.121) (`9f09a63`, run `51742608401` **success**, ARM64 `58.02 MB` / x86_64 `63.29 MB` / Universal `165.65 MB`) · [Customer v1.0.59](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.59) (`f2a940d`, run `51742599237` **success**, ARM64 `56.41 MB` / x86_64 `61.83 MB` / Universal `162.31 MB`).
+
+---
+
+## 25. December 25, 2026 (Batch 16) — Profile Change Review Workflow & v1.0.64 / v1.0.124
+
+* **Deployed**: `121d7bc` (run `51755412514` **success**, live `/health` `200`, `GET /api/v1/companion/profile/change-requests` & `POST /api/v1/internal/profile-change-requests/test/decision` verified `401`). Added `ProfileChangeRequest` (`profile_change_requests`), `POST/GET /companion/profile/change-requests`, and `POST /internal/profile-change-requests/:id/decision`.
+* **Paired Releases**: [Companion v1.0.124](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.124) (`51755439835`, ARM64 `58.02 MB` / x86_64 `63.29 MB` / Universal `165.66 MB`) · [Customer v1.0.64](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.64) (`51755430993`, ARM64 `56.43 MB` / x86_64 `61.85 MB` / Universal `162.33 MB`).
