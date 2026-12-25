@@ -140,19 +140,24 @@ describe('Companion 30-minute authoritative presence policy', () => {
     await expect(svc.setLiveAvailable('c1', true)).rejects.toBeInstanceOf(BadRequestException);
   });
 
-  it('expireStalePresences sweep marks >30m inactive companions offline', async () => {
+  it('expireStalePresences sweep uses atomic cutoff condition so concurrent heartbeat is never overwritten', async () => {
     const prisma = {
       companion: {
         findMany: jest.fn().mockResolvedValue([{ id: 'c-stale-1', lastActiveAt: null }]),
-        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
       },
     };
     const svc = new AvailabilityService(prisma as any);
     const expired = await svc.expireStalePresences(baseNow);
-    expect(expired).toBe(1);
-    expect(prisma.companion.updateMany).toHaveBeenCalledWith({
-      where: { id: { in: ['c-stale-1'] } },
-      data: { isOnline: false, isAvailable: false },
-    });
+    expect(expired).toBe(0);
+    expect(prisma.companion.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          id: { in: ['c-stale-1'] },
+          OR: [{ lastActiveAt: null }, { lastActiveAt: { lte: expect.any(Date) } }],
+        }),
+        data: { isOnline: false, isAvailable: false },
+      }),
+    );
   });
 });

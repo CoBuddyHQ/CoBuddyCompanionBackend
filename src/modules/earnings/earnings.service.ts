@@ -388,26 +388,9 @@ export class EarningsService {
       }
 
       return { payout, kyc, hasRazorpayX, fundAccountId, useDummyBalance, isTestMode, method };
-    }).then(async ({ payout, kyc, hasRazorpayX, fundAccountId, useDummyBalance, isTestMode, method }) => {
-      // Do not auto-dispatch live payouts without explicit approve step when PAYOUT_MODE=test dummy demo is used.
-      if (!useDummyBalance && !isTestMode && hasRazorpayX && fundAccountId) {
-        try {
-          await this.paymentsService.initiateCompanionPayout({
-            companionId,
-            amountINR: amount,
-            bankName: kyc?.bankName || 'Bank Account',
-            accountNumber: '',
-            ifscCode: kyc?.bankIfsc || '',
-            accountName: kyc?.bankHolderName || 'Companion',
-            payoutRecordId: payout.id,
-            method,
-            fundAccountId,
-          });
-        } catch (err: any) {
-          this.logger.warn(`Gateway payout dispatch deferred for ${payout.id}: ${err?.message || err}`);
-        }
-      }
-
+    }).then(async ({ payout, useDummyBalance, isTestMode, method }) => {
+      // Mandatory Admin approval gate: requestPayout() NEVER directly dispatches live payouts.
+      // Lifecycle: requested -> Admin approval -> provider payout -> verified webhook -> completed/failed.
       const fresh = await this.prisma.payoutRecord.findUnique({ where: { id: payout.id } });
       this.logger.log(
         `Payout request of ₹${amount} (${method}, test=${isTestMode}, dummy=${useDummyBalance}) recorded for companion ${companionId} (status: ${(fresh || payout).status})`,

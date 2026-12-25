@@ -1417,10 +1417,17 @@ export class KycService {
         phone: dto?.phone?.trim() || companion?.phone || undefined,
       });
 
-      const normalizedNameMatch = String(result.nameMatchResult || '').toUpperCase();
-      const hasNameMismatch =
-        normalizedNameMatch === 'NO_MATCH' || normalizedNameMatch === 'POOR_PARTIAL_MATCH';
-      const isNameEligible = !hasNameMismatch;
+      const resolvedHolderName =
+        dto?.name?.trim() || existingKyc?.bankHolderName || companion?.displayName || '';
+      const normalizedNameMatch = String(result.nameMatchResult || '').toUpperCase().trim();
+      // Strict positive allowlist: missing, blank, or UNKNOWN name_match_result MUST NOT verify.
+      const POSITIVE_NAME_MATCHES = new Set([
+        'DIRECT_MATCH',
+        'GOOD_PARTIAL_MATCH',
+        'MODERATE_PARTIAL_MATCH',
+      ]);
+      const isNameEligible = POSITIVE_NAME_MATCHES.has(normalizedNameMatch);
+      const hasNameMismatch = result.valid && !isNameEligible;
       const effectiveValid = result.valid && isNameEligible;
       const verificationStatus: 'verified' | 'sandbox_verified' | 'name_mismatch' | 'failed' =
         !result.isSandbox && effectiveValid
@@ -1430,6 +1437,12 @@ export class KycService {
             : hasNameMismatch
               ? 'name_mismatch'
               : 'failed';
+
+      // Bind verification result to the exact destination account without storing full account number.
+      const accountBindingHash = crypto
+        .createHash('sha256')
+        .update(`${bankAccount.replace(/\s+/g, '')}|${ifsc}|${resolvedHolderName.toLowerCase()}`)
+        .digest('hex');
 
       const consents = (existingKyc?.declarationConsents as Record<string, any>) || {};
       const bankMeta = {
@@ -1444,6 +1457,9 @@ export class KycService {
         bankName: result.bankName,
         nameMatchScore: result.nameMatchScore,
         nameMatchResult: result.nameMatchResult,
+        accountBindingHash,
+        maskedAccount: `••••${bankAccount.slice(-4)}`,
+        ifsc,
         checkedAt: new Date().toISOString(),
       };
 

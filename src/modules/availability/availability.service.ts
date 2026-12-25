@@ -21,30 +21,65 @@ export class AvailabilityService {
     reason: string | null,
     lastActiveAt: Date | null,
   ) {
-    const adminUrl = (process.env.ADMIN_API_URL || '').replace(/\/+$/, '');
     const internalSecret = process.env.INTERNAL_SERVICE_SECRET;
-    if (adminUrl && internalSecret) {
-      void fetch(`${adminUrl}/api/internal/companions/sync`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-internal-service-key': internalSecret,
-        },
-        body: JSON.stringify({
-          companionId,
-          isOnline,
-          isAvailable: isOnline,
-          presenceReason: reason,
-          lastActiveAt: lastActiveAt?.toISOString() ?? null,
-        }),
-        signal: AbortSignal.timeout(5000),
-      }).catch(() => {});
+    if (!internalSecret) return;
+
+    const adminUrl = (process.env.ADMIN_API_URL || '').replace(/\/+$/, '');
+    if (adminUrl) {
+      try {
+        const res = await fetch(`${adminUrl}/api/internal/companions/sync`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-internal-service-key': internalSecret,
+          },
+          body: JSON.stringify({
+            id: companionId,
+            isOnline,
+            isAvailable: isOnline,
+            presenceReason: reason,
+            lastActiveAt: lastActiveAt?.toISOString() ?? null,
+          }),
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!res.ok) {
+          this.logger.warn(`Admin presence sync returned HTTP ${res.status} for companion ${companionId}.`);
+        }
+      } catch (err: any) {
+        this.logger.warn(`Admin presence sync failed for companion ${companionId}: ${err?.message || 'network error'}`);
+      }
+    }
+
+    const customerUrl = (process.env.CUSTOMER_API_URL || '').replace(/\/+$/, '');
+    if (customerUrl) {
+      try {
+        const res = await fetch(`${customerUrl}/api/v1/internal/companions/presence`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-internal-service-key': internalSecret,
+          },
+          body: JSON.stringify({
+            companionId,
+            isOnline,
+            isAvailable: isOnline,
+            unavailableReason: reason,
+            lastActiveAt: lastActiveAt?.toISOString() ?? null,
+          }),
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!res.ok) {
+          this.logger.warn(`Customer presence cache invalidation returned HTTP ${res.status} for companion ${companionId}.`);
+        }
+      } catch (err: any) {
+        this.logger.warn(`Customer presence sync failed for companion ${companionId}: ${err?.message || 'network error'}`);
+      }
     }
   }
 
   /**
    * Authoritative 30-minute presence expiry sweep (runs every 5 min).
-   * Never relies on Android background timers.
+   * Uses atomic DB cutoff predicate so a concurrent heartbeat is NEVER overwritten offline.
    */
   @Cron('*/5 * * * *')
   async expireStalePresences(now: Date = new Date()): Promise<number> {
@@ -69,15 +104,24 @@ export class AvailabilityService {
       });
       if (stale.length === 0) return 0;
       const ids = stale.map((c) => c.id);
-      await this.prisma.companion.updateMany({
-        where: { id: { in: ids } },
+      const updated = await this.prisma.companion.updateMany({
+        where: {
+          id: { in: ids },
+          OR: [
+            { lastActiveAt: null },
+            { lastActiveAt: { lte: cutoff } },
+          ],
+        },
         data: { isOnline: false, isAvailable: false },
       });
-      this.logger.log(`Auto-expired ${ids.length} stale Companion presence(s) (>30m inactive).`);
-      for (const c of stale) {
-        void this.broadcastPresenceChange(c.id, false, 'stale_heartbeat', c.lastActiveAt ?? null);
+      const expiredCount = Number(updated?.count ?? ids.length);
+      if (expiredCount > 0) {
+        this.logger.log(`Auto-expired ${expiredCount} stale Companion presence(s) (>30m inactive).`);
+        for (const c of stale) {
+          void this.broadcastPresenceChange(c.id, false, 'stale_heartbeat', c.lastActiveAt ?? null);
+        }
       }
-      return ids.length;
+      return expiredCount;
     } catch {
       this.logger.warn('Stale presence expiry sweep failed; will retry on next interval.');
       return 0;
@@ -104,11 +148,17 @@ export class AvailabilityService {
     const reason = getCompanionUnavailableReason(companion, now);
     const effectivelyOnline = reason === null;
     if (reason === 'stale_heartbeat' && (companion.isOnline || companion.isAvailable)) {
-      await this.prisma.companion.update({
-        where: { id: companionId },
+      const cutoff = getPresenceCutoff(now);
+      const res = await this.prisma.companion.updateMany?.({
+        where: {
+          id: companionId,
+          OR: [{ lastActiveAt: null }, { lastActiveAt: { lte: cutoff } }],
+        },
         data: { isOnline: false, isAvailable: false },
       });
-      void this.broadcastPresenceChange(companionId, false, 'stale_heartbeat', companion.lastActiveAt ?? null);
+      if (!res || res.count > 0) {
+        void this.broadcastPresenceChange(companionId, false, 'stale_heartbeat', companion.lastActiveAt ?? null);
+      }
     }
 
     const lastActiveAt = companion.lastActiveAt ?? null;
@@ -132,7 +182,7 @@ export class AvailabilityService {
 
   /**
    * Authenticated foreground heartbeat (every 2-5 minutes).
-   * Strictly refuses to override manual Offline or Vacation Mode.
+   * Strictly atomic & refuses to override manual Offline, Vacation Mode, or already-expired (>30m) state.
    */
   async heartbeat(companionId: string, now: Date = new Date()) {
     const companion = await this.prisma.companion.findUnique({
@@ -173,36 +223,46 @@ export class AvailabilityService {
       };
     }
 
-    // Do NOT revive an already-expired session via background-delayed heartbeat past 30 min.
-    if (!isCompanionCurrentlyOnline(companion, now)) {
-      await this.prisma.companion.update({
-        where: { id: companionId },
-        data: { isOnline: false, isAvailable: false },
-      });
-      void this.broadcastPresenceChange(companionId, false, 'stale_heartbeat', companion.lastActiveAt ?? null);
-      return {
-        updated: false,
-        isOnline: false,
-        isAvailable: false,
-        vacationModeEnabled: false,
-        lastActiveAt: companion.lastActiveAt?.toISOString() ?? null,
-        expiresAt: null,
-        reason: 'stale_heartbeat',
-      };
+    const cutoff = getPresenceCutoff(now);
+    // Atomic check-and-refresh so an expiry sweep racing with heartbeat cannot corrupt state.
+    if (isCompanionCurrentlyOnline(companion, now)) {
+      const atomicRefresh = this.prisma.companion.updateMany
+        ? await this.prisma.companion.updateMany({
+            where: {
+              id: companionId,
+              isOnline: true,
+              isAvailable: true,
+              lastActiveAt: { gt: cutoff },
+            },
+            data: { lastActiveAt: now },
+          })
+        : (await this.prisma.companion.update({ where: { id: companionId }, data: { lastActiveAt: now } }), { count: 1 });
+      if (atomicRefresh.count > 0) {
+        return {
+          updated: true,
+          isOnline: true,
+          isAvailable: true,
+          vacationModeEnabled: false,
+          lastActiveAt: now.toISOString(),
+          expiresAt: new Date(now.getTime() + PRESENCE_TIMEOUT_MS).toISOString(),
+          reason: null,
+        };
+      }
     }
 
     await this.prisma.companion.update({
       where: { id: companionId },
-      data: { lastActiveAt: now },
+      data: { isOnline: false, isAvailable: false },
     });
+    void this.broadcastPresenceChange(companionId, false, 'stale_heartbeat', companion.lastActiveAt ?? null);
     return {
-      updated: true,
-      isOnline: true,
-      isAvailable: true,
+      updated: false,
+      isOnline: false,
+      isAvailable: false,
       vacationModeEnabled: false,
-      lastActiveAt: now.toISOString(),
-      expiresAt: new Date(now.getTime() + PRESENCE_TIMEOUT_MS).toISOString(),
-      reason: null,
+      lastActiveAt: companion.lastActiveAt?.toISOString() ?? null,
+      expiresAt: null,
+      reason: 'stale_heartbeat',
     };
   }
 
@@ -298,6 +358,13 @@ export class AvailabilityService {
 
   // ── PUT /companion/availability/vacation — Endpoints.AVAILABILITY.VACATION ──────
   async setVacationMode(companionId: string, dto: { enabled: boolean; awayFrom?: string; returnOn?: string }) {
+    if (dto.awayFrom && dto.returnOn) {
+      const fromMs = Date.parse(dto.awayFrom);
+      const toMs = Date.parse(dto.returnOn);
+      if (Number.isFinite(fromMs) && Number.isFinite(toMs) && toMs < fromMs) {
+        throw new BadRequestException('Vacation return date must be on or after the away date.');
+      }
+    }
     const mode = await this.prisma.vacationMode.upsert({
       where: { companionId },
       update: { enabled: dto.enabled, awayFrom: dto.awayFrom, returnOn: dto.returnOn },
@@ -341,6 +408,11 @@ export class AvailabilityService {
   async addOverride(companionId: string, dto: any) {
     const startDate = dto.startDate || dto.date || new Date().toISOString();
     const endDate = dto.endDate || dto.date || startDate;
+    const startMs = Date.parse(startDate);
+    const endMs = Date.parse(endDate);
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) {
+      throw new BadRequestException('Override end date must be valid and on or after the start date.');
+    }
     const reason = dto.reason || 'Personal Leave';
     const note = dto.note || null;
     const fullDay = dto.fullDay ?? (dto.isBlocked ?? true);

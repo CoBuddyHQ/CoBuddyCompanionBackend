@@ -74,6 +74,63 @@ describe('KycService.verifyBank security & Cashfree BAV V2 guards', () => {
     );
   });
 
+  it('rejects LIVE bank verification when name_match_result is missing or UNKNOWN', async () => {
+    process.env.CASHFREE_SECURE_ID_CLIENT_ID = 'prod_client_id';
+    process.env.CASHFREE_SECURE_ID_CLIENT_SECRET = 'prod_client_secret';
+    process.env.CASHFREE_SECURE_ID_BASE_URL = 'https://api.cashfree.com/verification';
+
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        reference_id: 102,
+        account_status: 'VALID',
+        account_status_code: 'ACCOUNT_IS_VALID',
+        name_at_bank: 'UNKNOWN HOLDER',
+      }),
+    }) as any;
+
+    const prisma = {
+      companion: { findUnique: jest.fn().mockResolvedValue({ displayName: 'Test Holder', phone: '9999999999' }) },
+      companionKYC: {
+        findUnique: jest.fn().mockResolvedValue({
+          bankHolderName: 'Test Holder',
+          bankIfsc: 'HDFC0001234',
+          bankVerified: true,
+          declarationConsents: {},
+        }),
+        upsert: jest.fn().mockResolvedValue({}),
+      },
+      moduleCompletion: { create: jest.fn() },
+    };
+    const progressEngine = { getOnboardingStatus: jest.fn().mockResolvedValue({ pct: 90 }) };
+    const service = new KycService(
+      prisma as any,
+      progressEngine as any,
+      undefined,
+      undefined,
+      undefined,
+      new CashfreeSecureIdService(),
+    );
+
+    const res: any = await service.verifyBank('comp-1', {
+      bankId: 'bank-1234',
+      bankAccount: '12345678901234',
+      ifsc: 'HDFC0001234',
+      name: 'Test Holder',
+    });
+    expect(res).toMatchObject({
+      success: false,
+      bankVerified: false,
+      verificationStatus: 'name_mismatch',
+    });
+    const upsertCall = prisma.companionKYC.upsert.mock.calls[0][0];
+    expect(upsertCall.update.bankVerified).toBe(false);
+    expect(upsertCall.update.declarationConsents.bankVerification.accountBindingHash).toHaveLength(64);
+    expect(JSON.stringify(upsertCall)).not.toContain('12345678901234');
+    expect(prisma.moduleCompletion.create).not.toHaveBeenCalled();
+  });
+
   it('rejects LIVE bank verification when Cashfree reports owner name NO_MATCH', async () => {
     process.env.CASHFREE_SECURE_ID_CLIENT_ID = 'prod_client_id';
     process.env.CASHFREE_SECURE_ID_CLIENT_SECRET = 'prod_client_secret';
@@ -216,6 +273,8 @@ describe('KycService.verifyBank security & Cashfree BAV V2 guards', () => {
         account_status: 'VALID',
         account_status_code: 'ACCOUNT_IS_VALID',
         name_at_bank: 'TEST HOLDER',
+        name_match_result: 'DIRECT_MATCH',
+        name_match_score: '100.00',
         bank_name: 'HDFC BANK',
       }),
     }) as any;

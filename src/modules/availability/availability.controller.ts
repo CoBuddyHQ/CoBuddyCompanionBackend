@@ -1,6 +1,13 @@
 import { Controller, Get, Post, Put, Delete, Body, Param, UseGuards, HttpCode, HttpStatus } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { AvailabilityService } from './availability.service';
+import {
+  AddDateOverrideDto,
+  AddSlotDto,
+  LiveAvailabilityDto,
+  UpdateSlotDto,
+  VacationModeDto,
+} from './dto/availability.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CurrentCompanion } from '../../common/decorators/current-companion.decorator';
 import { JwtPayload } from '../auth/strategies/jwt.strategy';
@@ -37,14 +44,14 @@ export class AvailabilityController {
   /** PUT /companion/availability/live */
   @Put('live')
   @ApiOperation({ summary: 'Set live availability' })
-  setLiveAvailable(@CurrentCompanion() c: JwtPayload, @Body('isAvailable') isAvailable: boolean) {
-    return this.availabilityService.setLiveAvailable(c.sub, isAvailable);
+  setLiveAvailable(@CurrentCompanion() c: JwtPayload, @Body() dto: LiveAvailabilityDto) {
+    return this.availabilityService.setLiveAvailable(c.sub, dto.isAvailable);
   }
 
   /** PUT /companion/availability/vacation */
   @Put('vacation')
   @ApiOperation({ summary: 'Enable or disable vacation mode' })
-  setVacationMode(@CurrentCompanion() c: JwtPayload, @Body() dto: any) {
+  setVacationMode(@CurrentCompanion() c: JwtPayload, @Body() dto: VacationModeDto) {
     return this.availabilityService.setVacationMode(c.sub, dto);
   }
 
@@ -70,7 +77,7 @@ export class AvailabilityController {
   /** POST /companion/availability/overrides */
   @Post('overrides')
   @ApiOperation({ summary: 'Add a date override' })
-  addOverride(@CurrentCompanion() c: JwtPayload, @Body() dto: any) {
+  addOverride(@CurrentCompanion() c: JwtPayload, @Body() dto: AddDateOverrideDto) {
     return this.availabilityService.addOverride(c.sub, dto);
   }
 
@@ -84,14 +91,14 @@ export class AvailabilityController {
   /** POST /companion/availability/slots */
   @Post('slots')
   @ApiOperation({ summary: 'Add a custom slot' })
-  addSlot(@CurrentCompanion() c: JwtPayload, @Body() dto: any) {
+  addSlot(@CurrentCompanion() c: JwtPayload, @Body() dto: AddSlotDto) {
     return this.availabilityService.addSlot(c.sub, dto);
   }
 
   /** PUT /companion/availability/slots/:id */
   @Put('slots/:id')
   @ApiOperation({ summary: 'Update a custom slot' })
-  updateSlot(@CurrentCompanion() c: JwtPayload, @Param('id') id: string, @Body() dto: any) {
+  updateSlot(@CurrentCompanion() c: JwtPayload, @Param('id') id: string, @Body() dto: UpdateSlotDto) {
     return this.availabilityService.updateSlot(c.sub, id, dto);
   }
 
