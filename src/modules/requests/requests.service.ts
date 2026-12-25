@@ -9,6 +9,12 @@ import {
   getCompanionUnavailableReason,
   isCompanionCurrentlyOnline,
 } from '../availability/presence.util';
+import {
+  DEFAULT_BOOKING_POLICY,
+  getPaymentHoldMinutesForMode,
+  hasSessionGapConflict,
+  inferBookingMode,
+} from '../availability/booking-policy.util';
 
 @Injectable()
 export class RequestsService {
@@ -231,38 +237,118 @@ export class RequestsService {
     if (!companion) {
       throw new NotFoundException(`Companion with ID ${dto.companionId} is not eligible for a booking`);
     }
-    if (!isCompanionCurrentlyOnline(companion)) {
-      const reason = getCompanionUnavailableReason(companion);
-      throw new ConflictException(
-        reason === 'vacation_mode'
-          ? 'Companion is currently on vacation and unavailable for new bookings.'
-          : 'Companion currently unavailable for new bookings.',
-      );
+    const bookingMode = inferBookingMode(proposedStart, now, (dto as any).bookingMode);
+    if (bookingMode === 'book_now') {
+      // Book Now requires companion to be genuinely online & free right now.
+      if (!isCompanionCurrentlyOnline(companion)) {
+        const reason = getCompanionUnavailableReason(companion);
+        throw new ConflictException(
+          reason === 'vacation_mode'
+            ? 'Companion is currently on vacation and unavailable for new bookings.'
+            : 'Companion is currently offline for Book Now requests. Try Schedule Later for upcoming slots.',
+        );
+      }
+    } else if (companion.vacationMode?.enabled === true) {
+      // Schedule Later allows offline companions, blocking only overlapping vacation dates.
+      const vac = await this.prisma.vacationMode?.findUnique?.({
+        where: { companionId: dto.companionId },
+        select: { enabled: true, awayFrom: true, returnOn: true },
+      }).catch(() => null);
+      const hasDates = Boolean(vac?.awayFrom && vac?.returnOn);
+      if (!hasDates) {
+        throw new ConflictException(
+          'Companion is currently on vacation and unavailable for new bookings.',
+        );
+      }
+      const fromMs = Date.parse(String(vac!.awayFrom));
+      const toMs = Date.parse(String(vac!.returnOn)) + 86_400_000;
+      if (
+        Number.isFinite(fromMs) &&
+        Number.isFinite(toMs) &&
+        proposedStart.getTime() < toMs &&
+        proposedEnd.getTime() > fromMs
+      ) {
+        throw new ConflictException(
+          'Selected date overlaps the companion vacation period.',
+        );
+      }
     }
     const hourlyRate = companion.hourlyRate === null ? 0 : Number(companion.hourlyRate);
     if (!Number.isFinite(hourlyRate) || hourlyRate <= 0) {
       throw new BadRequestException('Companion has no published positive rate.');
     }
 
-    const overlap = await this.prisma.session.findFirst({
-      where: {
-        companionId: dto.companionId,
-        status: { in: ['upcoming', 'pre_arrival', 'checked_in', 'active', 'extending'] },
-        scheduledStart: { lt: proposedEnd },
-        scheduledEnd: { gt: proposedStart },
-      },
-    });
-    if (overlap) throw new ConflictException('Companion already has an overlapping active session.');
-    const overlappingRequest = await this.prisma.bookingRequest.findFirst({
-      where: {
-        companionId: dto.companionId,
-        status: 'pending',
-        proposedStart: { lt: proposedEnd },
-        proposedEnd: { gt: proposedStart },
-        expiresAt: { gt: new Date() },
-      },
-    });
-    if (overlappingRequest) throw new ConflictException('Companion already has an overlapping pending request.');
+    const gapMinutes = DEFAULT_BOOKING_POLICY.betweenSessionGapMinutes;
+    const gapMs = gapMinutes * 60_000;
+    const candidateSessions = await (this.prisma.session.findMany
+      ? this.prisma.session.findMany({
+          where: {
+            companionId: dto.companionId,
+            status: { in: ['upcoming', 'pre_arrival', 'checked_in', 'active', 'extending'] },
+            scheduledStart: { lt: new Date(proposedEnd.getTime() + gapMs) },
+            scheduledEnd: { gt: new Date(proposedStart.getTime() - gapMs) },
+          },
+          select: { id: true, scheduledStart: true, scheduledEnd: true },
+        })
+      : this.prisma.session.findFirst({
+          where: {
+            companionId: dto.companionId,
+            status: { in: ['upcoming', 'pre_arrival', 'checked_in', 'active', 'extending'] },
+            scheduledStart: { lt: proposedEnd },
+            scheduledEnd: { gt: proposedStart },
+          },
+        }).then((r: any) => (r ? [r] : [])));
+    const overlap = (candidateSessions || []).find((s: any) =>
+      s?.scheduledStart && s?.scheduledEnd
+        ? hasSessionGapConflict(
+            proposedStart.getTime(),
+            proposedEnd.getTime(),
+            new Date(s.scheduledStart).getTime(),
+            new Date(s.scheduledEnd).getTime(),
+            gapMinutes,
+          )
+        : Boolean(s),
+    );
+    if (overlap) {
+      throw new ConflictException(
+        `Companion already has a session within the ${gapMinutes}-minute gap window.`,
+      );
+    }
+
+    const candidatePending = await (this.prisma.bookingRequest.findMany
+      ? this.prisma.bookingRequest.findMany({
+          where: {
+            companionId: dto.companionId,
+            status: 'pending',
+            proposedStart: { lt: new Date(proposedEnd.getTime() + gapMs) },
+            proposedEnd: { gt: new Date(proposedStart.getTime() - gapMs) },
+            expiresAt: { gt: now },
+          },
+          select: { id: true, proposedStart: true, proposedEnd: true },
+        })
+      : this.prisma.bookingRequest.findFirst({
+          where: {
+            companionId: dto.companionId,
+            status: 'pending',
+            proposedStart: { lt: proposedEnd },
+            proposedEnd: { gt: proposedStart },
+            expiresAt: { gt: now },
+          },
+        }).then((r: any) => (r ? [r] : [])));
+    const overlappingRequest = (candidatePending || []).find((r: any) =>
+      r?.proposedStart && r?.proposedEnd
+        ? hasSessionGapConflict(
+            proposedStart.getTime(),
+            proposedEnd.getTime(),
+            new Date(r.proposedStart).getTime(),
+            new Date(r.proposedEnd).getTime(),
+            gapMinutes,
+          )
+        : Boolean(r),
+    );
+    if (overlappingRequest) {
+      throw new ConflictException('Companion already has an overlapping pending request.');
+    }
 
     const category = this.mapToCategoryEnum(dto.category);
     const companionCategories = Array.isArray((companion as any).categories)
@@ -639,18 +725,44 @@ export class RequestsService {
       const acceptedEnd = req.status === 'counter_proposed'
         ? req.counterProposedEnd ?? req.proposedEnd
         : req.proposedEnd;
-      const conflict = await tx.session.findFirst({
-        where: {
-          companionId,
-          status: { notIn: ['completed', 'cancelled', 'no_show'] },
-          scheduledStart: { lt: acceptedEnd },
-          scheduledEnd: { gt: acceptedStart },
-        },
-        select: { id: true },
-      });
+      const gapMinutes = DEFAULT_BOOKING_POLICY.betweenSessionGapMinutes;
+      const gapMs = gapMinutes * 60_000;
+      const candidateConflicts = await (tx.session.findMany
+        ? tx.session.findMany({
+            where: {
+              companionId,
+              status: { notIn: ['completed', 'cancelled', 'no_show'] },
+              scheduledStart: { lt: new Date(acceptedEnd.getTime() + gapMs) },
+              scheduledEnd: { gt: new Date(acceptedStart.getTime() - gapMs) },
+            },
+            select: { id: true, scheduledStart: true, scheduledEnd: true },
+          })
+        : tx.session.findFirst({
+            where: {
+              companionId,
+              status: { notIn: ['completed', 'cancelled', 'no_show'] },
+              scheduledStart: { lt: acceptedEnd },
+              scheduledEnd: { gt: acceptedStart },
+            },
+            select: { id: true },
+          }).then((r: any) => (r ? [r] : [])));
+      const conflict = (candidateConflicts || []).find((s: any) =>
+        s.scheduledStart && s.scheduledEnd
+          ? hasSessionGapConflict(
+              acceptedStart.getTime(),
+              acceptedEnd.getTime(),
+              new Date(s.scheduledStart).getTime(),
+              new Date(s.scheduledEnd).getTime(),
+              gapMinutes,
+            )
+          : true,
+      );
       if (conflict) {
-        throw new ConflictException('This time overlaps another accepted companion booking.');
+        throw new ConflictException(
+          `This time is within the required ${gapMinutes}-minute gap of another accepted booking.`,
+        );
       }
+      const paymentHoldMinutes = getPaymentHoldMinutesForMode(acceptedStart, now);
 
       const claim = await tx.bookingRequest.updateMany({
         where: {

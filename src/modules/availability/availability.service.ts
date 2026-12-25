@@ -24,6 +24,19 @@ export class AvailabilityService {
     const internalSecret = process.env.INTERNAL_SERVICE_SECRET;
     if (!internalSecret) return;
 
+    // Include coarse city + service areas so Admin sees WHERE an online companion takes bookings
+    // (no silent precise GPS tracking outside active consented sessions).
+    let city: string | null = null;
+    try {
+      const comp = await this.prisma.companion.findUnique?.({
+        where: { id: companionId },
+        select: { city: true },
+      });
+      city = comp?.city ? String(comp.city).trim() : null;
+    } catch {
+      city = null;
+    }
+
     const adminUrl = (process.env.ADMIN_API_URL || '').replace(/\/+$/, '');
     if (adminUrl) {
       try {
@@ -35,6 +48,7 @@ export class AvailabilityService {
           },
           body: JSON.stringify({
             id: companionId,
+            ...(city ? { city } : {}),
             isOnline,
             isAvailable: isOnline,
             presenceReason: reason,
@@ -374,7 +388,35 @@ export class AvailabilityService {
       await this.prisma.companion.update({ where: { id: companionId }, data: { isAvailable: false, isOnline: false } });
       void this.broadcastPresenceChange(companionId, false, 'vacation_mode', null);
     }
-    return mode;
+    // Never silently cancel existing confirmed bookings; warn companion about overlapping sessions.
+    let conflictingSessions: Array<{ sessionId: string; scheduledStart: string; venueName: string }> = [];
+    if (dto.enabled && this.prisma.session?.findMany) {
+      const fromMs = dto.awayFrom ? Date.parse(dto.awayFrom) : NaN;
+      const toMs = dto.returnOn ? Date.parse(dto.returnOn) + 86_400_000 : NaN;
+      const upcoming = await this.prisma.session
+        .findMany({
+          where: {
+            companionId,
+            status: { in: ['upcoming', 'pre_arrival', 'checked_in', 'active', 'extending'] },
+            ...(Number.isFinite(fromMs) && Number.isFinite(toMs)
+              ? { scheduledStart: { lt: new Date(toMs) }, scheduledEnd: { gt: new Date(fromMs) } }
+              : {}),
+          },
+          select: { id: true, scheduledStart: true, venueName: true },
+          take: 20,
+        })
+        .catch(() => []);
+      conflictingSessions = (upcoming || []).map((s: any) => ({
+        sessionId: s.id,
+        scheduledStart: s.scheduledStart instanceof Date ? s.scheduledStart.toISOString() : String(s.scheduledStart),
+        venueName: s.venueName || '',
+      }));
+    }
+    return {
+      ...mode,
+      conflictingSessions,
+      existingBookingsProtected: true,
+    };
   }
 
   // ── PUT /companion/availability/weekly/:day — Endpoints.AVAILABILITY.WEEKLY_DAY ─

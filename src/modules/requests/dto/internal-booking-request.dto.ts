@@ -100,6 +100,16 @@ export class CreateInternalBookingRequestDto {
 
   @IsDateString()
   expiresAt: string;
+
+  @IsOptional()
+  @IsIn(['book_now', 'scheduled'])
+  bookingMode?: 'book_now' | 'scheduled';
+
+  @IsOptional()
+  @IsNumber()
+  @Min(5)
+  @Max(120)
+  paymentHoldMinutes?: number;
 }
 
 export class ModifyInternalBookingRequestDto {
