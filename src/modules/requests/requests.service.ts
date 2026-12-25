@@ -439,6 +439,27 @@ export class RequestsService {
       data: { paymentStatus },
     });
 
+    if (paymentStatus === 'refunded') {
+      // Never allow unpaid earnings on a refunded booking to become payout-eligible.
+      try {
+        const session = await this.prisma.session?.findUnique?.({
+          where: { requestId: bookingId },
+          select: { id: true },
+        });
+        if (session?.id && this.prisma.earningsTransaction?.updateMany) {
+          await this.prisma.earningsTransaction.updateMany({
+            where: {
+              sessionId: session.id,
+              status: { in: ['pending_review', 'approved', 'payout_eligible'] },
+            },
+            data: { status: 'on_hold' },
+          });
+        }
+      } catch {
+        // Non-fatal defensive hold; booking paymentStatus is already updated.
+      }
+    }
+
     if (paymentStatus === 'paid' && existing.paymentStatus !== 'paid') {
       await this.prisma.notification.create({
         data: {
