@@ -1,4 +1,4 @@
-﻿# CoBuddy Companion Backend — Enterprise NestJS Service
+# CoBuddy Companion Backend — Enterprise NestJS Service
 
 [![NestJS Version](https://img.shields.io/badge/NestJS-11.0.0-E0234E?style=flat-square&logo=nestjs)](https://nestjs.com/)
 [![Prisma ORM](https://img.shields.io/badge/Prisma-7.9.1-2D3748?style=flat-square&logo=prisma)](https://www.prisma.io/)
@@ -429,7 +429,14 @@ npm run lint
 
 ---
 
-## 19. December 24, 2026 (Released) — Server-Bound Active Liveness Nonce, Consent & Verified-ID Age Check
+## 20. December 25, 2026 (Batch 7 Deployed) — Cashfree Face Liveness Adapter & Strict Sandbox Isolation
+
+* **Deployed**: Commit `bdff811`, Azure deploy `51656980860` (**success**, `/health` HTTP `200`). Published APKs: [Companion v1.0.115](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.115) (run `51660167360`, ARM64 `58.00 MB` / x86_64 `63.27 MB` / Universal `165.63 MB`) · [Customer v1.0.54](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.54) (run `51656994577`, ARM64 `56.39 MB` / x86_64 `61.82 MB` / Universal `162.29 MB`).
+* **Cashfree Face Liveness (`face-verification.service.ts`, `liveness-session.service.ts`, `face-verification.spec.ts`)**: Added `POST /face-liveness` fallback behind existing `CASHFREE_SECURE_ID_*` credentials when `FACE_MATCH_SERVICE_URL` is unset, safe HTTPS/local image loader with `basename()` traversal guards, spoof/multiple-face/no-face rejection (`retry_required`), and strict sandbox isolation (`isSandbox: true` stays `manual_review`, never approves production KYC).
+
+---
+
+## 21. December 24, 2026 (Released) — Server-Bound Active Liveness Nonce, Consent & Verified-ID Age Check
 
 * **Liveness Sessions (`src/modules/kyc/liveness-session.service.ts`, `kyc.controller.ts`, `kyc.service.ts`, `dto/kyc.dto.ts`)**: Added `POST /companion/kyc/liveness/session` and `POST /companion/kyc/liveness/verify` binding each single front-camera selfie attempt to explicit consent, CSPRNG single-use nonce, 5-min expiry, authenticated companion ID, randomized challenge sequence, `FaceVerificationService`, strict sandbox isolation (`sandboxResultOnly`), and 18+ age eligibility strictly from verified ID/profile DOB.
 * **Verification**: Jest **7/7 KYC suites (46/46 tests) PASS**; `nest build` exit `0`; secret scan **0 hits**. Released to `main` (Batch 6).
