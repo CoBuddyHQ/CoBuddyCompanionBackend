@@ -29,6 +29,9 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
       'CREATE INDEX IF NOT EXISTS "session_extension_requests_sessionId_status_idx" ON "session_extension_requests"("sessionId", "status");',
       'CREATE INDEX IF NOT EXISTS "session_extension_requests_bookingId_status_idx" ON "session_extension_requests"("bookingId", "status");',
       'CREATE INDEX IF NOT EXISTS "session_extension_requests_companionId_status_idx" ON "session_extension_requests"("companionId", "status");',
+      'CREATE TABLE IF NOT EXISTS "profile_change_requests" ("id" TEXT NOT NULL, "applicantType" TEXT NOT NULL DEFAULT \'COMPANION\', "applicantId" TEXT NOT NULL, "requestedFields" JSONB NOT NULL, "previousSnapshot" JSONB NOT NULL, "reason" TEXT, "status" TEXT NOT NULL DEFAULT \'PENDING_REVIEW\', "reviewNotes" TEXT, "reviewedByStaffId" TEXT, "reviewedByName" TEXT, "faceMatchStatus" TEXT, "auditLog" JSONB NOT NULL DEFAULT \'[]\'::jsonb, "decidedAt" TIMESTAMP(3), "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP, "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP, CONSTRAINT "profile_change_requests_pkey" PRIMARY KEY ("id"));',
+      'CREATE INDEX IF NOT EXISTS "profile_change_requests_applicantId_status_idx" ON "profile_change_requests"("applicantId", "status");',
+      'CREATE INDEX IF NOT EXISTS "profile_change_requests_status_createdAt_idx" ON "profile_change_requests"("status", "createdAt");',
     ];
     for (const sql of statements) {
       try {

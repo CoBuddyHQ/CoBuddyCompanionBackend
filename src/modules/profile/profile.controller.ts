@@ -3,6 +3,8 @@ import {
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { ProfileService } from './profile.service';
+import { ProfileChangeRequestService } from './profile-change-request.service';
+import { CreateProfileChangeRequestDto } from './dto/profile-change-request.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CurrentCompanion } from '../../common/decorators/current-companion.decorator';
 import { JwtPayload } from '../auth/strategies/jwt.strategy';
@@ -19,7 +21,10 @@ import {
 @UseGuards(JwtAuthGuard)
 @Controller('companion/profile')
 export class ProfileController {
-  constructor(private readonly profileService: ProfileService) {}
+  constructor(
+    private readonly profileService: ProfileService,
+    private readonly changeRequests: ProfileChangeRequestService,
+  ) {}
 
   /** PUT /api/v1/companion/profile/interests */
   @Put('interests')
@@ -177,5 +182,22 @@ export class ProfileController {
   @ApiOperation({ summary: 'Mark a trust task as completed and update score' })
   completeTrustTask(@CurrentCompanion() c: JwtPayload, @Body() dto: { taskId: string; points: number }) {
     return this.profileService.completeTrustTask(c.sub, dto);
+  }
+
+  /** GET /api/v1/companion/profile/change-requests */
+  @Get('change-requests')
+  @ApiOperation({ summary: 'List my profile/identity change review requests' })
+  listProfileChangeRequests(@CurrentCompanion() c: JwtPayload) {
+    return this.changeRequests.listMine(c.sub);
+  }
+
+  /** POST /api/v1/companion/profile/change-requests */
+  @Post('change-requests')
+  @ApiOperation({ summary: 'Submit locked identity or photo change request for Admin review' })
+  createProfileChangeRequest(
+    @CurrentCompanion() c: JwtPayload,
+    @Body() dto: CreateProfileChangeRequestDto,
+  ) {
+    return this.changeRequests.createRequest(c.sub, dto);
   }
 }
