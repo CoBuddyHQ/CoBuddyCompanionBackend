@@ -1,5 +1,6 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { MasterDataService } from '../master-data/master-data.service';
 
 export interface OnboardingStatus {
   profile: any;
@@ -50,7 +51,10 @@ export interface OnboardingStatus {
 
 @Injectable()
 export class ProgressEngineService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    @Optional() private readonly masterData?: MasterDataService,
+  ) {}
 
   // List of all required modules in logical linear order
   private readonly MODULES = [
@@ -98,7 +102,17 @@ export class ProgressEngineService {
     const completedModules: string[] = [];
     const pendingModules: string[] = [];
 
-    // Evaluate each module based on ACTUAL db presence
+    // Evaluate each module based on ACTUAL db presence and published selection/pricing limits
+    const bundle = await this.masterData?.getBundle?.().catch(() => null);
+    const catLimits = bundle?.systemConfig?.companionCategorySelectionLimits;
+    const minCats = Number.isInteger(Number(catLimits?.min)) && Number(catLimits?.min) >= 1 ? Number(catLimits.min) : 1;
+    const maxCats = Number.isInteger(Number(catLimits?.max)) && Number(catLimits?.max) >= minCats ? Number(catLimits.max) : 3;
+    const areaLimits = bundle?.systemConfig?.companionServiceAreaLimits;
+    const maxAreas = Number.isInteger(Number(areaLimits?.max)) && Number(areaLimits?.max) >= 1 ? Number(areaLimits.max) : null;
+    const rateLimits = bundle?.systemConfig?.pricing?.baseHourlyRateLimit;
+    const minRate = rateLimits && Number.isFinite(Number(rateLimits.min)) ? Number(rateLimits.min) : null;
+    const maxRate = rateLimits && Number.isFinite(Number(rateLimits.max)) ? Number(rateLimits.max) : null;
+
     const checkModule = (id: string, isComplete: boolean) => {
       if (isComplete) completedModules.push(id);
       else pendingModules.push(id);
@@ -119,8 +133,9 @@ export class ProgressEngineService {
     // 4. Interests & personality
     checkModule('interests', !!(companion?.interestTags && companion.interestTags.length > 0));
 
-    // 5. Experience categories
-    checkModule('categories', !!(companion?.categories && companion.categories.length > 0));
+    // 5. Experience categories (must respect min/max published limits)
+    const catCount = companion?.categories?.length ?? 0;
+    checkModule('categories', catCount >= minCats && catCount <= maxCats);
 
     // 6. Spoken languages
     checkModule('languages', !!(companion?.languages && companion.languages.length > 0));
@@ -136,8 +151,9 @@ export class ProgressEngineService {
     const hasWorkPrefs = companion?.workPreferences && Object.keys(companion.workPreferences).length > 0;
     checkModule('work_preference', !!hasWorkPrefs);
 
-    // 10. Service areas
-    checkModule('service_area', !!(companion?.serviceAreas && companion.serviceAreas.length > 0));
+    // 10. Service areas (must stay within max published limit when configured)
+    const areaCount = companion?.serviceAreas?.length ?? 0;
+    checkModule('service_area', areaCount > 0 && (maxAreas === null || areaCount <= maxAreas));
 
     // 11. Communication & style preferences
     const hasCommPrefs = companion?.commActivityPrefs && Object.keys(companion.commActivityPrefs).length > 0;
@@ -159,8 +175,13 @@ export class ProgressEngineService {
     const addressProofUploaded = Boolean(kyc.addressDocumentUrl);
     checkModule('address', !!(addressProofUploaded || (kyc.addressLine1 && kyc.addressCity && kyc.addressPinCode)));
 
-    // 17. Companion pricing
-    checkModule('pricing', !!(companion?.hourlyRate && Number(companion.hourlyRate) > 0));
+    // 17. Companion pricing (must stay within published hourly rate bounds)
+    const hourlyRate = Number(companion?.hourlyRate ?? 0);
+    const rateValid =
+      hourlyRate > 0 &&
+      (minRate === null || hourlyRate >= minRate) &&
+      (maxRate === null || hourlyRate <= maxRate);
+    checkModule('pricing', rateValid);
 
     // 18. PAN Tax details
     checkModule('pan', !!(kyc.maskedPan));

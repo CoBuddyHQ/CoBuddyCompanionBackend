@@ -670,6 +670,13 @@ export class ProfileService {
     if (!companion.categories.length || !companion.languages.length || !companion.hourlyRate) {
       throw new BadRequestException('Select categories, languages and an hourly rate before submitting your profile');
     }
+    const bundle = await this.masterData?.getBundle?.().catch(() => null);
+    const catLimits = bundle?.systemConfig?.companionCategorySelectionLimits;
+    const minCats = Number.isInteger(Number(catLimits?.min)) && Number(catLimits?.min) >= 1 ? Number(catLimits.min) : 1;
+    const maxCats = Number.isInteger(Number(catLimits?.max)) && Number(catLimits?.max) >= minCats ? Number(catLimits.max) : 3;
+    if (companion.categories.length < minCats || companion.categories.length > maxCats) {
+      throw new BadRequestException(`Select between ${minCats} and ${maxCats} categories before submitting your profile.`);
+    }
 
     const updated = await this.prisma.companion.update({
       where: { id: companionId },
