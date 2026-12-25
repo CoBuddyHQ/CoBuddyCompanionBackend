@@ -26,6 +26,7 @@ import { PaymentsModule } from './modules/payments/payments.module';
 import { InternalModule } from './modules/internal/internal.module';
 import { MapsModule } from './modules/maps/maps.module';
 import { MasterDataModule } from './modules/master-data/master-data.module';
+import { QaFixturesModule } from './modules/qa/qa-fixtures.module';
 
 import { ServeStaticModule } from '@nestjs/serve-static';
 import { join } from 'path';
@@ -77,6 +78,7 @@ import { AppController } from './app.controller';
     InternalModule,
     MapsModule,
     MasterDataModule,
+    QaFixturesModule,
   ],
   controllers: [AppController],
   providers: [

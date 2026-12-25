@@ -53,6 +53,9 @@ function validateEnvironment(): void {
     if (process.env.OTP_TEST_BYPASS_ENABLED === 'true') {
       invalidProductionConfig.push([startupExit.testOtpEnabled, 'OTP_TEST_BYPASS_ENABLED must be false']);
     }
+    if (process.env.QA_FIXTURES_ENABLED === 'true') {
+      invalidProductionConfig.push([startupExit.testOtpEnabled, 'QA_FIXTURES_ENABLED must be false']);
+    }
     if (!isValidRedisUrl(process.env.REDIS_URL)) {
       invalidProductionConfig.push([startupExit.redisConfig, 'REDIS_URL must be a valid redis:// or rediss:// URL']);
     }
