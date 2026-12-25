@@ -9,6 +9,7 @@ import {
   computeVerifiedAgeEligibility,
 } from './liveness-session.service';
 import { CashfreeSecureIdService } from './cashfree-secure-id.service';
+import { IfscLookupService, type IfscLookupResult } from './ifsc-lookup.service';
 import { InternalBridgeService } from '../internal/internal-bridge.service';
 import { MasterDataService } from '../master-data/master-data.service';
 import { BasicDetailsDto, SaveDeclarationDto, SubmitGovernmentIdDto, UpdateGovernmentIdTypeDto, SubmitSelfieDto, SaveAddressDto, SavePanDto, SaveBankDto, VerifyBankDto, SaveUpiDto, VerifyUpiDto, InitiateGovtIdDto, VerifyGovtIdOtpDto, StartDigiLockerDto, SupportedGovtIdType } from './dto/kyc.dto';
@@ -35,7 +36,17 @@ export class KycService {
     @Optional() private faceVerification?: FaceVerificationService,
     @Optional() private cashfreeSecureId?: CashfreeSecureIdService,
     @Optional() private livenessSessions?: LivenessSessionService,
+    @Optional() private ifscLookup?: IfscLookupService,
   ) {}
+
+  async lookupIfsc(ifsc: string): Promise<IfscLookupResult> {
+    if (!this.ifscLookup) {
+      throw new ServiceUnavailableException(
+        'IFSC lookup service is not configured on this server.',
+      );
+    }
+    return this.ifscLookup.lookup(ifsc);
+  }
 
   // ─── GET /companion/kyc/status ───────────────────────────────────────────────
   // Matches VerificationHubScreen — returns full KYC status
@@ -1318,29 +1329,48 @@ export class KycService {
       !Array.isArray(existingKyc.declarationConsents)
         ? { ...(existingKyc.declarationConsents as Record<string, any>) }
         : {};
-    // Reset stale bank verification metadata & fund account on ANY bank detail change.
+    // Reset stale bank verification metadata, IFSC lookup & fund account on ANY bank detail change.
     delete existingConsents.bankVerification;
+    delete existingConsents.ifscLookup;
     if (existingConsents.razorpayX && typeof existingConsents.razorpayX === 'object') {
       const nextRpx = { ...existingConsents.razorpayX };
       delete nextRpx.bankFundAccountId;
       existingConsents.razorpayX = nextRpx;
     }
 
-    const simulateSandboxOnly =
-      !this.cashfreeSecureId?.hasCashfreeConfig() &&
-      process.env.ALLOW_SIMULATED_PAYMENTS === 'true' &&
-      process.env.NODE_ENV !== 'production';
-    if (simulateSandboxOnly) {
-      existingConsents.bankVerification = {
-        provider: 'local_sandbox',
-        environment: 'sandbox',
-        isSandbox: true,
-        sandboxVerified: true,
-        accountStatus: 'SANDBOX_PENDING',
-        status: 'sandbox_verified',
-        checkedAt: new Date().toISOString(),
-      };
+    // Free authoritative Razorpay IFSC bank/branch lookup (existence only — never proves account ownership).
+    let ifscInfo: IfscLookupResult | null = null;
+    let ifscLookupStatus: 'verified' | 'unavailable' | 'skipped' = 'skipped';
+    if (this.ifscLookup) {
+      try {
+        ifscInfo = await this.ifscLookup.lookup(ifsc);
+        ifscLookupStatus = 'verified';
+        existingConsents.ifscLookup = {
+          provider: ifscInfo.provider,
+          ifsc: ifscInfo.ifsc,
+          bank: ifscInfo.bank,
+          branch: ifscInfo.branch,
+          city: ifscInfo.city,
+          state: ifscInfo.state,
+          imps: ifscInfo.imps,
+          neft: ifscInfo.neft,
+          rtgs: ifscInfo.rtgs,
+          upi: ifscInfo.upi,
+          checkedAt: new Date().toISOString(),
+        };
+      } catch (err) {
+        if (err instanceof BadRequestException) {
+          throw err;
+        }
+        ifscLookupStatus = 'unavailable';
+      }
     }
+
+    const requestedBankName = dto.bankName?.trim();
+    const resolvedBankName =
+      ifscInfo?.bank && (!requestedBankName || requestedBankName.toLowerCase() === 'bank account')
+        ? ifscInfo.bank
+        : requestedBankName || ifscInfo?.bank || 'Bank Account';
 
     await this.prisma.companionKYC.upsert({
       where: { companionId },
@@ -1349,7 +1379,7 @@ export class KycService {
         maskedBankAccount: maskedAccount,
         bankIfsc: ifsc,
         bankAccountType: dto.accountType ?? 'savings',
-        bankName: dto.bankName?.trim() || 'Bank Account',
+        bankName: resolvedBankName,
         // Strict rule: bankVerified=true ONLY via successful LIVE Cashfree BAV verification.
         bankVerified: false,
         razorpayFundAccountId: null,
@@ -1361,7 +1391,7 @@ export class KycService {
         maskedBankAccount: maskedAccount,
         bankIfsc: ifsc,
         bankAccountType: dto.accountType ?? 'savings',
-        bankName: dto.bankName?.trim() || 'Bank Account',
+        bankName: resolvedBankName,
         bankVerified: false,
         declarationConsents: existingConsents,
       },
@@ -1371,13 +1401,29 @@ export class KycService {
       onboardingStatus: await this.progressEngine.getOnboardingStatus(companionId),
       bankId: `bank-${companionId.slice(-8)}`,
       maskedAccount,
-      bankName: dto.bankName?.trim() || 'Bank Account',
+      bankName: resolvedBankName,
+      ifsc,
+      ifscLookupStatus,
+      ifscDetails: ifscInfo
+        ? {
+            bank: ifscInfo.bank,
+            branch: ifscInfo.branch,
+            city: ifscInfo.city,
+            state: ifscInfo.state,
+            imps: ifscInfo.imps,
+            neft: ifscInfo.neft,
+            rtgs: ifscInfo.rtgs,
+            upi: ifscInfo.upi,
+            provider: ifscInfo.provider,
+          }
+        : null,
       bankVerified: false,
-      sandboxVerified: simulateSandboxOnly,
-      verificationStatus: simulateSandboxOnly ? 'sandbox_verified' : 'pending',
-      message: simulateSandboxOnly
-        ? 'Bank account saved (Sandbox mode — not approved for real payouts). Complete verification to proceed.'
-        : 'Bank account saved. Complete Cashfree bank verification before requesting withdrawals.',
+      sandboxVerified: false,
+      verificationStatus: 'pending',
+      message:
+        ifscLookupStatus === 'verified'
+          ? `Bank branch confirmed (${ifscInfo!.bank}${ifscInfo!.branch ? ` — ${ifscInfo!.branch}` : ''}). Complete bank account ownership verification before requesting withdrawals.`
+          : 'Bank account saved. Complete Cashfree bank verification before requesting withdrawals.',
     };
   }
 
@@ -1585,51 +1631,11 @@ export class KycService {
       };
     }
 
-    const allowSimulatedBankVerify =
-      process.env.ALLOW_SIMULATED_PAYMENTS === 'true' &&
-      process.env.NODE_ENV !== 'production';
-    if (!allowSimulatedBankVerify) {
-      throw new ServiceUnavailableException(
-        'Bank account verification provider is not configured. Your account remains pending verification.',
-      );
-    }
-
-    const existingSim = await this.prisma.companionKYC.findUnique?.({
-      where: { companionId },
-      select: { declarationConsents: true },
-    }).catch(() => null);
-    const simConsents =
-      existingSim?.declarationConsents &&
-      typeof existingSim.declarationConsents === 'object' &&
-      !Array.isArray(existingSim.declarationConsents)
-        ? { ...(existingSim.declarationConsents as Record<string, any>) }
-        : {};
-    simConsents.bankVerification = {
-      provider: 'local_sandbox',
-      environment: 'sandbox',
-      isSandbox: true,
-      sandboxVerified: true,
-      status: 'sandbox_verified',
-      accountStatus: 'SANDBOX_VALID',
-      checkedAt: new Date().toISOString(),
-    };
-    await this.prisma.companionKYC.update({
-      where: { companionId },
-      data: {
-        bankVerified: false,
-        declarationConsents: simConsents,
-      },
-    });
-    const onboardingStatus = await this.progressEngine.getOnboardingStatus(companionId);
-    return {
-      success: true,
-      isSandbox: true,
-      onboardingStatus,
-      bankVerified: false,
-      sandboxVerified: true,
-      verificationStatus: 'sandbox_verified',
-      message: 'Sandbox verified (test only — live payouts require real Cashfree LIVE verification).',
-    };
+    // Fail closed in ALL environments when Cashfree Secure ID is not configured.
+    // Never write fake/local_sandbox verified statuses without an authoritative provider response.
+    throw new ServiceUnavailableException(
+      'Bank account verification provider is not configured. Your account remains pending verification.',
+    );
   }
 
   // ─── POST /companion/kyc/emergency-contact ───────────────────────────────────

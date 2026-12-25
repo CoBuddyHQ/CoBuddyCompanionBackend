@@ -60,8 +60,12 @@ export class AuthService {
       } while (isReservedTestOtp(otp));
 
       await sendMsg91Otp(dto.phone, otp, expiresIn, {
-        authKey: this.config.get<string>('MSG91_AUTH_KEY'),
-        templateId: this.config.get<string>('MSG91_OTP_TEMPLATE_ID'),
+        authKey:
+          this.config.get<string>('MSG91_AUTH_KEY') ||
+          this.config.get<string>('MSG91_AUTHKEY'),
+        templateId:
+          this.config.get<string>('MSG91_OTP_TEMPLATE_ID') ||
+          this.config.get<string>('MSG91_TEMPLATE_ID'),
       });
     }
 

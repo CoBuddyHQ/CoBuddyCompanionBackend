@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Body, Query, UseGuards, HttpCode, HttpStatus } from '@nestjs/common';
+import { Controller, Get, Post, Body, Param, Query, UseGuards, HttpCode, HttpStatus } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth, ApiBody } from '@nestjs/swagger';
 import { KycService } from './kyc.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
@@ -134,6 +134,13 @@ export class KycController {
   @ApiOperation({ summary: 'Save PAN details (masked) — PANTaxDetailsScreen' })
   savePan(@CurrentCompanion() c: JwtPayload, @Body() dto: SavePanDto) {
     return this.kycService.savePan(c.sub, dto);
+  }
+
+  /** GET /companion/kyc/ifsc/:ifsc — Free authoritative Razorpay IFSC bank/branch lookup */
+  @Get('companion/kyc/ifsc/:ifsc')
+  @ApiOperation({ summary: 'Lookup bank and branch details via Razorpay IFSC (does not prove account ownership)' })
+  lookupIfsc(@Param('ifsc') ifsc: string) {
+    return this.kycService.lookupIfsc(ifsc);
   }
 
   /** POST /companion/kyc/bank — Endpoints.KYC.SAVE_BANK */
