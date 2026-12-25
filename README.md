@@ -491,3 +491,11 @@ npm run lint
 * **Updated (`2b13a2b`, deploy `51763215719`)**: Added `IfscLookupService` (`https://ifsc.razorpay.com/{IFSC}`, 24h capped cache) + `GET /api/v1/companion/kyc/ifsc/:ifsc` and integrated into `saveBank()` (existence-only — never sets `bankVerified=true`). Removed fake `local_sandbox` `sandbox_verified` paths from `saveBank()` and `verifyBank()` so unconfigured Cashfree fails closed. Aligned MSG91 sender env names (`MSG91_AUTH_KEY`/`MSG91_AUTHKEY` & `MSG91_OTP_TEMPLATE_ID`/`MSG91_TEMPLATE_ID`).
 * **Tests**: `47/47` suites (`261/261` tests) **PASS**, `tsc=0`, `nest build=0`.
 * **Paired Releases**: [Companion v1.0.125](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.125) (`51760615699`, ARM64 `58.03 MB` / x86_64 `63.29 MB` / Universal `165.66 MB`) · [Customer v1.0.65](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.65) (`51760605682`, ARM64 `56.59 MB` / x86_64 `62.01 MB` / Universal `162.49 MB`).
+
+---
+
+## 27. December 25, 2026 (Batch 18) — Hardened Isolated QA Guards & Cashfree Sandbox Real-Data Block
+
+* **Updated (`99c1a93` deploy `51766199703` success, `42dbf95`)**: Hardened `qa-fixture.util.ts` (zero live `companionKYC` / `bankVerified` writes, zero shared Azure exposure). Added explicit dummy-account & dummy-VPA allowlists in `CashfreeSecureIdService` so real bank details/VPAs are blocked before any outbound call in sandbox mode.
+* **Tests**: `49/49` suites (`270/270` tests **PASS**), `tsc=0`, `nest build=0`. Local Cashfree Sandbox dummy BAV `HTTP 200 VALID` (IP `152.58.25.22`); Azure Companion still lacks `CASHFREE_SECURE_ID_BASE_URL`/`CLIENT_ID`/`CLIENT_SECRET` & has 31 possible outbound IPs vs Cashfree max 25.
+* **Paired Releases**: [Companion v1.0.127](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.127) (ARM64 `58.03 MB` / x86_64 `63.30 MB` / Universal `165.66 MB`) · [Customer v1.0.67](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.67) (ARM64 `56.59 MB` / x86_64 `62.01 MB` / Universal `162.49 MB`).
