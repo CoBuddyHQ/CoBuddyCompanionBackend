@@ -9,6 +9,15 @@
 
 The **Companion Backend** is the core server application powering the **CoBuddy Companion Platform** (Mobile & Web). Built with **NestJS**, **Prisma ORM**, **PostgreSQL**, and **Redis**, this service orchestrates companion onboarding applications, availability scheduling, booking request approvals and counter-offers, session check-ins, financial earnings ledgers, atomic payout withdrawals, and emergency safety workflows.
 
+
+### Current Android beta releases (Dec 25, 2026)
+
+[Customer v1.0.70](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.70) · [Customer ARM64 APK](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/download/v1.0.70/CoBuddy-Customer_v1.0.70-arm64-v8a.apk) · [Companion v1.0.134](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.134) · [Companion ARM64 APK](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/download/v1.0.134/CoBuddy-Companion_v1.0.134-arm64-v8a.apk)
+
+**Backend deployments:** [Customer 94bd3e3](https://github.com/CoBuddyHQ/CobuddyCustomerBackend/actions/runs/51773198055) (extension payment provider status/retry), [Companion 9b18654](https://github.com/CoBuddyHQ/CoBuddyCompanionBackend/actions/runs/51774319869) (onboarding category, area and rate limits) and [Admin 2cb28b1](https://github.com/CoBuddyHQ/CoBuddy-Admin/actions/runs/51758894854) succeeded.
+
+**QA status (Dec 25, 2026):** Customer signed release [51773208408](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/actions/runs/51773208408) succeeded. Companion [PR #39](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/pull/39) is included in signed release [51780568372](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/actions/runs/51780568372); main TypeScript and 249/249 unit tests passed. Test-only [PR #40](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/pull/40) passed 251/251 tests, including the rendered category screen with mocked save/reload and retry. [Fresh API 35 x86_64 emulator smoke](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/actions/runs/51783592729) verified checksum, installation and launch without immediate app crash. Physical ARM64 phone, actual account login/category save/relogin and end-to-end KYC/payment remain unverified.
+
 ---
 
 ## Table of Contents
