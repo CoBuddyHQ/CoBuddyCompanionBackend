@@ -143,6 +143,10 @@ export class InternalCompanionQueryDto {
   isOnline?: boolean | string;
 
   @IsOptional()
+  @IsIn(['book_now', 'scheduled'])
+  bookingMode?: 'book_now' | 'scheduled';
+
+  @IsOptional()
   page?: number;
 
   @IsOptional()

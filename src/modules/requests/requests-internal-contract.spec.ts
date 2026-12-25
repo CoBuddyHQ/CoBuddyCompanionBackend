@@ -222,4 +222,76 @@ describe('RequestsService payment status sync', () => {
       status: 'cancelled',
     });
   });
+
+  it('quiets scheduled future booking request notifications when companion is in an active session', async () => {
+    const start = new Date(Date.now() + 48 * 60 * 60_000);
+    const end = new Date(start.getTime() + 60 * 60_000);
+    const gateway = {
+      emitNewBookingRequest: jest.fn(),
+      emitNotification: jest.fn(),
+      emitBookingUpdated: jest.fn(),
+    };
+    const prisma: any = {
+      companion: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'comp-1',
+          accountStatus: 'active',
+          verificationStatus: 'approved',
+          isOnline: false,
+          isAvailable: false,
+          lastActiveAt: null,
+          vacationMode: null,
+          hourlyRate: 700,
+          city: 'Bhopal',
+          categories: [{ category: 'cafe_conversation' }],
+          serviceAreas: [{ city: 'Bhopal', area: 'Arera' }],
+        }),
+      },
+      bookingRequest: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        findFirst: jest.fn().mockResolvedValue(null),
+        findMany: jest.fn().mockResolvedValue([]),
+        create: jest.fn().mockImplementation(async ({ data }: any) => ({
+          ...data,
+          createdAt: new Date(),
+          receivedAt: new Date(),
+        })),
+      },
+      session: {
+        findMany: jest.fn().mockResolvedValue([]),
+        findFirst: jest.fn().mockImplementation(async ({ where }: any) => {
+          const statuses = where?.status?.in || [];
+          if (statuses.length === 2 && statuses.includes('active') && statuses.includes('extending')) {
+            return { id: 'live-sess-1' };
+          }
+          return null;
+        }),
+      },
+      notification: { create: jest.fn().mockResolvedValue({ id: 'notif-q' }) },
+      $transaction: jest.fn(async (cb: any) => cb(prisma)),
+    };
+    const service = new RequestsService(prisma, gateway as any, {} as any);
+    await service.createInternalRequest({
+      bookingId: 'bkg-sched-quiet',
+      companionId: 'comp-1',
+      customerId: 'cust-1',
+      customerInitials: 'AS',
+      customerVerified: true,
+      customerSafetyConsent: true,
+      category: 'cafe_conversation',
+      venueName: 'Third Wave Coffee',
+      venueCity: 'Bhopal',
+      proposedStart: start.toISOString(),
+      proposedEnd: end.toISOString(),
+      expiresAt: new Date(Date.now() + 12 * 60 * 60_000).toISOString(),
+      durationMinutes: 60,
+      estimatedEarning: 700,
+    } as any);
+
+    expect(gateway.emitNewBookingRequest).toHaveBeenCalledTimes(1);
+    expect(gateway.emitNotification).toHaveBeenCalledWith(
+      'comp-1',
+      expect.objectContaining({ priority: 'low', silent: true }),
+    );
+  });
 });

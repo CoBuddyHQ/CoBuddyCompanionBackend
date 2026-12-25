@@ -123,8 +123,24 @@ export class InternalService {
     const limit = Math.min(Math.max(Number(query.limit) || 20, 1), 100);
     const skip = (page - 1) * limit;
 
+    const isScheduledMode = query.bookingMode === 'scheduled';
     const now = new Date();
-    const andClauses: Record<string, any>[] = [buildActivePresenceWhere(now)];
+    const andClauses: Record<string, any>[] = !isScheduledMode
+      ? [buildActivePresenceWhere(now)]
+      : [
+          {
+            OR: [
+              { vacationMode: null },
+              { vacationMode: { enabled: false } },
+              {
+                AND: [
+                  { vacationMode: { awayFrom: { not: null } } },
+                  { vacationMode: { returnOn: { not: null } } },
+                ],
+              },
+            ],
+          },
+        ];
 
     const whereClause: any = {
       accountStatus: 'active',
@@ -169,6 +185,7 @@ export class InternalService {
     const customerLat = query.lat !== undefined ? Number(query.lat) : undefined;
     const customerLng = query.lng !== undefined ? Number(query.lng) : undefined;
     const hasCustomerCoords =
+      !isScheduledMode &&
       customerLat !== undefined &&
       customerLng !== undefined &&
       Number.isFinite(customerLat) &&
@@ -177,10 +194,18 @@ export class InternalService {
       customerLat <= 90 &&
       customerLng >= -180 &&
       customerLng <= 180;
-    const maxDistanceFilter =
-      query.maxDistance !== undefined && Number.isFinite(Number(query.maxDistance)) && Number(query.maxDistance) > 0
+    const requestedMaxDistance =
+      !isScheduledMode &&
+      query.maxDistance !== undefined &&
+      Number.isFinite(Number(query.maxDistance)) &&
+      Number(query.maxDistance) > 0
         ? Number(query.maxDistance)
         : undefined;
+    // Book Now defaults to a 5 km nearby radius whenever customer coordinates are provided.
+    const maxDistanceFilter =
+      !isScheduledMode && hasCustomerCoords
+        ? (requestedMaxDistance ?? 5)
+        : requestedMaxDistance;
 
     const bundle = await this.masterData?.getBundle?.().catch(() => null);
     const shouldFilterDistanceInMemory = hasCustomerCoords && maxDistanceFilter !== undefined;
@@ -205,8 +230,17 @@ export class InternalService {
       this.prisma.companion.count({ where: whereClause }),
     ]);
 
-    const searchable = companions.filter((c: any) => c?.settings?.showInSearch !== false);
-    this.logger.log(`Matched ${searchable.length} published companions from ${total} eligible records.`);
+    const searchable = companions.filter((c: any) => {
+      if (c?.settings?.showInSearch === false) return false;
+      if (isScheduledMode && c?.vacationMode?.enabled === true) {
+        const hasBoundedDates = Boolean(c.vacationMode?.awayFrom && c.vacationMode?.returnOn);
+        if (!hasBoundedDates) return false;
+      }
+      return true;
+    });
+    this.logger.log(
+      `Matched ${searchable.length} published companions (mode=${isScheduledMode ? 'scheduled' : 'book_now'}) from ${total} eligible records.`,
+    );
 
     let sanitized = searchable.map((c) =>
       this.sanitizeCompanionPublic(
@@ -226,7 +260,13 @@ export class InternalService {
               : maxDistanceFilter;
           return item.distanceKm <= maxDistanceFilter && item.distanceKm <= radiusLimit;
         })
-        .sort((a: any, b: any) => (a.distanceKm ?? 9999) - (b.distanceKm ?? 9999));
+        .sort((a: any, b: any) => {
+          const distDiff = (a.approximateDistanceKm ?? a.distanceKm ?? 9999) - (b.approximateDistanceKm ?? b.distanceKm ?? 9999);
+          if (distDiff !== 0) return distDiff;
+          const ratingDiff = (Number(b.rating) || 0) - (Number(a.rating) || 0);
+          if (ratingDiff !== 0) return ratingDiff;
+          return (Number(a.hourlyRate) || Number.MAX_SAFE_INTEGER) - (Number(b.hourlyRate) || Number.MAX_SAFE_INTEGER);
+        });
       const matchedTotal = sanitized.length;
       const sliced = sanitized.slice(skip, skip + limit);
       return {
@@ -779,6 +819,12 @@ export class InternalService {
 
     const unavailableReason = getCompanionUnavailableReason(c);
     const onlineNow = unavailableReason === null;
+    const indefiniteVacation =
+      c.vacationMode?.enabled === true && (!c.vacationMode?.awayFrom || !c.vacationMode?.returnOn);
+    const acceptsScheduled =
+      (c.accountStatus === undefined || c.accountStatus === null || c.accountStatus === 'active') &&
+      (c.verificationStatus === undefined || c.verificationStatus === null || c.verificationStatus === 'approved') &&
+      !indefiniteVacation;
     const lastActive = onlineNow
       ? 'Online'
       : unavailableReason === 'vacation_mode'
@@ -814,6 +860,8 @@ export class InternalService {
       isAvailable: onlineNow,
       isOnline: onlineNow,
       isBookable: onlineNow,
+      acceptsBookNow: onlineNow,
+      acceptsScheduled,
       unavailableReason,
       lastActive,
       photoUrl: c.photoUrl || null,
@@ -838,13 +886,20 @@ export class InternalService {
       typeof (c.workPreferences as any).serviceCenter?.latitude === 'number' &&
       typeof (c.workPreferences as any).serviceCenter?.longitude === 'number'
         ? (() => {
-            const distKm = this.calculateHaversineKm(
+            const rawDistKm = this.calculateHaversineKm(
               customerCoords.lat,
               customerCoords.lng,
               Number((c.workPreferences as any).serviceCenter.latitude),
               Number((c.workPreferences as any).serviceCenter.longitude),
             );
-            return { distanceKm: distKm, distance: `${distKm} km` };
+            // Privacy P0: round public discovery distance to 0.5 km steps to prevent triangulation.
+            const approxKm = Math.max(0.5, Math.round(rawDistKm * 2) / 2);
+            return {
+              distanceKm: approxKm,
+              approximateDistanceKm: approxKm,
+              distance: `~${approxKm} km away`,
+              distanceLabel: `~${approxKm} km away`,
+            };
           })()
         : {}),
       schedule: scheduleSummary,

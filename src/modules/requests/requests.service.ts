@@ -421,21 +421,38 @@ export class RequestsService {
 
     const requestResponse = this.toRequestResponse(created);
 
-    // 1. Emit dedicated real-time socket event for companion app
+    // Quiet disruptive alerts for future scheduled requests while companion is in an active session.
+    const inActiveSession =
+      bookingMode === 'scheduled' &&
+      Boolean(
+        await this.prisma.session
+          ?.findFirst?.({
+            where: {
+              companionId: dto.companionId,
+              status: { in: ['active', 'extending'] },
+            },
+            select: { id: true },
+          })
+          .catch(() => null),
+      );
+
+    // 1. Emit dedicated real-time socket event for companion app inbox state
     this.notificationsGateway.emitNewBookingRequest(dto.companionId, requestResponse);
 
-    // 2. Emit live notification payload with explicit actionRoute & deep-link parameters
+    // 2. Emit live notification payload (silenced during active sessions for future scheduled requests)
     this.notificationsGateway.emitNotification(dto.companionId, {
       notificationId: `notif-${created.id}`,
       type: 'request',
       category: 'request',
-      priority: 'high',
+      priority: inActiveSession ? 'low' : 'high',
+      silent: inActiveSession,
       title: 'New Booking Request',
       body: `You received a booking request from ${dto.customerInitials || 'Customer'} at ${dto.venueName}`,
       actionRoute: 'CPN_082_NewBookingRequestDetail',
       actionParams: { requestId: created.id },
       data: {
         requestId: created.id,
+        bookingMode,
         route: 'CPN_082_NewBookingRequestDetail',
         params: { requestId: created.id },
       },

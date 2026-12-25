@@ -299,5 +299,134 @@ describe('InternalService companion reactivation boundary', () => {
     // Privacy P0: exact serviceCenter coordinates are never leaked to public discovery.
     expect(result.companions[0].serviceCenter).toBeNull();
     expect(result.companions[0].serviceAreaLabel).toBe('Bhopal Center');
+    expect(result.companions[0].approximateDistanceKm).toBe(result.companions[0].distanceKm);
+    expect(result.companions[0].distanceLabel).toMatch(/^~\d+(\.5)? km away$/);
+  });
+
+  it('returns offline companions and ignores live GPS radius in scheduled mode while hiding indefinite vacation', async () => {
+    const prisma = {
+      companion: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'offline-ok',
+            displayName: 'Offline Buddy',
+            accountStatus: 'active',
+            verificationStatus: 'approved',
+            isOnline: false,
+            isAvailable: false,
+            hourlyRate: 750,
+            travelRadius: 5,
+            workPreferences: {
+              serviceCenter: { latitude: 19.076, longitude: 72.8777, label: 'Mumbai' },
+            },
+            settings: { showInSearch: true },
+            categories: [],
+            languages: [],
+            serviceAreas: [],
+            galleryPhotos: [],
+            weeklySchedules: [],
+          },
+          {
+            id: 'vac-indefinite',
+            displayName: 'Away Forever',
+            accountStatus: 'active',
+            verificationStatus: 'approved',
+            isOnline: false,
+            isAvailable: false,
+            vacationMode: { enabled: true, awayFrom: null, returnOn: null },
+            hourlyRate: 750,
+            settings: { showInSearch: true },
+            categories: [],
+            languages: [],
+            serviceAreas: [],
+            galleryPhotos: [],
+            weeklySchedules: [],
+          },
+        ]),
+        count: jest.fn().mockResolvedValue(2),
+      },
+    };
+    const service = new InternalService(prisma as any, {} as any);
+    const result = await service.getCompanions({
+      bookingMode: 'scheduled',
+      lat: 23.2599,
+      lng: 77.4126,
+      maxDistance: 5,
+    });
+
+    expect(result.companions.map((c: any) => c.id)).toEqual(['offline-ok']);
+    expect(result.companions[0].acceptsBookNow).toBe(false);
+    expect(result.companions[0].acceptsScheduled).toBe(true);
+    expect(result.companions[0].distanceKm).toBeUndefined();
+    const whereUsed = prisma.companion.findMany.mock.calls[0][0].where;
+    expect(JSON.stringify(whereUsed)).not.toContain('"isOnline":true');
+  });
+
+  it('defaults Book Now discovery to 5 km radius and sorts by rounded distance, rating desc, then hourly rate asc', async () => {
+    const prisma = {
+      companion: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'near-lower-rated',
+            displayName: 'Near 4.2',
+            hourlyRate: 500,
+            rating: 4.2,
+            totalReviews: 10,
+            travelRadius: 10,
+            workPreferences: { serviceCenter: { latitude: 23.26, longitude: 77.4126, label: 'Center' } },
+            settings: { showInSearch: true },
+            categories: [],
+            languages: [],
+            serviceAreas: [],
+            galleryPhotos: [],
+            weeklySchedules: [],
+          },
+          {
+            id: 'near-top-rated',
+            displayName: 'Near 4.9',
+            hourlyRate: 900,
+            rating: 4.9,
+            totalReviews: 10,
+            travelRadius: 10,
+            workPreferences: { serviceCenter: { latitude: 23.2602, longitude: 77.4126, label: 'Center' } },
+            settings: { showInSearch: true },
+            categories: [],
+            languages: [],
+            serviceAreas: [],
+            galleryPhotos: [],
+            weeklySchedules: [],
+          },
+          {
+            id: 'outside-default-5km',
+            displayName: 'Far 8km',
+            hourlyRate: 400,
+            rating: 5.0,
+            totalReviews: 10,
+            travelRadius: 15,
+            workPreferences: { serviceCenter: { latitude: 23.33, longitude: 77.4126, label: 'North' } },
+            settings: { showInSearch: true },
+            categories: [],
+            languages: [],
+            serviceAreas: [],
+            galleryPhotos: [],
+            weeklySchedules: [],
+          },
+        ]),
+        count: jest.fn().mockResolvedValue(3),
+      },
+    };
+    const service = new InternalService(prisma as any, {} as any);
+    const result = await service.getCompanions({
+      bookingMode: 'book_now',
+      lat: 23.2599,
+      lng: 77.4126,
+    });
+
+    expect(result.companions.map((c: any) => c.id)).toEqual([
+      'near-top-rated',
+      'near-lower-rated',
+    ]);
+    expect(result.companions[0].approximateDistanceKm).toBe(0.5);
+    expect(result.companions[0].distanceLabel).toBe('~0.5 km away');
   });
 });

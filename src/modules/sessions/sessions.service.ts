@@ -43,6 +43,119 @@ export class SessionsService {
   private readonly lastReconciledStatuses = new Map<string, string>();
   private readonly lastLocationTimestampBySession = new Map<string, number>();
   private extensionExpiryRunning = false;
+  private reminderCronRunning = false;
+
+  @Cron('*/5 * * * *')
+  async sendScheduledSessionReminders(now = new Date()): Promise<number> {
+    if (
+      this.reminderCronRunning ||
+      !this.prisma?.session?.findMany ||
+      !this.prisma?.notification?.findFirst ||
+      !this.prisma?.notification?.create
+    ) {
+      return 0;
+    }
+    this.reminderCronRunning = true;
+    let sent = 0;
+    try {
+      const nowMs = now.getTime();
+      const windowStart = new Date(nowMs + 10 * 60_000);
+      const windowEnd = new Date(nowMs + 1455 * 60_000); // 24.25h
+      const sessions = await this.prisma.session.findMany({
+        where: {
+          status: { in: ['upcoming', 'pre_arrival'] },
+          scheduledStart: { gte: windowStart, lte: windowEnd },
+        },
+        select: {
+          id: true,
+          requestId: true,
+          companionId: true,
+          venueName: true,
+          scheduledStart: true,
+        },
+        take: 200,
+      });
+
+      const windows: Array<{
+        key: '24h' | '1h' | '15m';
+        minMinutes: number;
+        maxMinutes: number;
+        title: string;
+        bodyFn: (venue: string) => string;
+      }> = [
+        {
+          key: '24h',
+          minMinutes: 1410, // 23.5h
+          maxMinutes: 1455, // 24.25h
+          title: 'Session Reminder — 24 Hours',
+          bodyFn: (venue) => `Your upcoming session at ${venue} starts in about 24 hours.`,
+        },
+        {
+          key: '1h',
+          minMinutes: 50,
+          maxMinutes: 65,
+          title: 'Session Reminder — 1 Hour',
+          bodyFn: (venue) => `Your session at ${venue} starts in about 1 hour. Please plan your travel.`,
+        },
+        {
+          key: '15m',
+          minMinutes: 10,
+          maxMinutes: 20,
+          title: 'Session Reminder — 15 Minutes',
+          bodyFn: (venue) => `Your session at ${venue} starts in about 15 minutes.`,
+        },
+      ];
+
+      for (const s of sessions || []) {
+        const startMs = new Date(s.scheduledStart).getTime();
+        if (!Number.isFinite(startMs)) continue;
+        const minsAway = (startMs - nowMs) / 60_000;
+        const matched = windows.find((w) => minsAway >= w.minMinutes && minsAway <= w.maxMinutes);
+        if (!matched) continue;
+
+        const existing = await this.prisma.notification.findFirst({
+          where: {
+            companionId: s.companionId,
+            type: 'session',
+            title: matched.title,
+            data: { contains: s.id },
+          },
+          select: { id: true },
+        });
+        if (existing) continue;
+
+        const venue = s.venueName || 'the meeting venue';
+        const body = matched.bodyFn(venue);
+        const notif = await this.prisma.notification.create({
+          data: {
+            companionId: s.companionId,
+            type: 'session',
+            title: matched.title,
+            body,
+            data: JSON.stringify({
+              sessionId: s.id,
+              requestId: s.requestId || null,
+              reminderKey: matched.key,
+              route: 'CPN_097_SessionDetail',
+              params: { sessionId: s.id },
+            }),
+            isRead: false,
+          },
+        });
+        this.notificationsGateway?.emitNotification?.(s.companionId, notif);
+        sent += 1;
+      }
+      if (sent > 0) {
+        this.logger.log(`Sent ${sent} scheduled session reminder(s).`);
+      }
+      return sent;
+    } catch {
+      this.logger.warn('Scheduled session reminder cron encountered an error.');
+      return sent;
+    } finally {
+      this.reminderCronRunning = false;
+    }
+  }
 
   @Cron('* * * * *')
   async expirePendingExtensions(): Promise<number> {

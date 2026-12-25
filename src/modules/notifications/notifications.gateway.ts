@@ -179,7 +179,7 @@ export class NotificationsGateway
     if (this.server && companionId) {
       this.server.to(`companion_${companionId}`).emit('notification', notificationData);
     }
-    if (this.fcmService && notificationData?.title) {
+    if (!notificationData?.silent && this.fcmService && notificationData?.title) {
       const category = String(notificationData.category || notificationData.type || 'system');
       const rawData =
         typeof notificationData.data === 'string'
