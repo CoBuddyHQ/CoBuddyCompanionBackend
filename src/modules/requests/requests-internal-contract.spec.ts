@@ -151,22 +151,36 @@ describe('RequestsService payment status sync', () => {
     expect(prisma.notification.create).toHaveBeenCalledTimes(1);
   });
 
-  it('cancels pending request and upcoming session on S2S cancel and notifies companion', async () => {
+  it('cancels pending request and upcoming session on S2S cancel and notifies companion with real session ID', async () => {
     const gateway = { emitBookingUpdated: jest.fn(), emitSessionUpdated: jest.fn(), emitNotification: jest.fn() };
     const prisma = {
       bookingRequest: {
         findUnique: jest.fn().mockResolvedValue({ id: 'booking-1', companionId: 'comp-1', status: 'accepted', venueName: 'Blue Tokai' }),
         update: jest.fn().mockResolvedValue({}),
       },
-      session: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      session: {
+        findMany: jest.fn().mockResolvedValue([{ id: 'session-real-1' }]),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
       notification: { create: jest.fn().mockResolvedValue({ id: 'notif-1' }) },
     };
 
     const service = new RequestsService(prisma as any, gateway as any, {} as any);
     const res = await service.cancelInternalBooking('booking-1', 'Customer plans changed');
-    expect(res).toEqual({ success: true, cancelled: true, bookingId: 'booking-1', status: 'cancelled' });
+    expect(res).toEqual({
+      success: true,
+      cancelled: true,
+      bookingId: 'booking-1',
+      status: 'cancelled',
+      cancelledSessionIds: ['session-real-1'],
+    });
     expect(prisma.session.updateMany).toHaveBeenCalled();
     expect(gateway.emitBookingUpdated).toHaveBeenCalledWith('comp-1', { requestId: 'booking-1', status: 'cancelled' });
     expect(gateway.emitSessionUpdated).toHaveBeenCalledWith('comp-1', { sessionId: 'booking-1', status: 'cancelled' });
+    expect(gateway.emitSessionUpdated).toHaveBeenCalledWith('comp-1', {
+      sessionId: 'session-real-1',
+      requestId: 'booking-1',
+      status: 'cancelled',
+    });
   });
 });

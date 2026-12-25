@@ -165,7 +165,7 @@ export class SessionsService {
     }
   }
 
-  private async reconcileStaleSession(session: any, targetStatus: 'cancelled' | 'completed', endedAt: Date, reason: string) {
+  private async reconcileStaleSession(session: any, targetStatus: 'cancelled' | 'completed' | 'no_show', endedAt: Date, reason: string) {
     if (!this.prisma?.session?.update) return false;
     try {
       await this.prisma.session.update({
@@ -177,22 +177,33 @@ export class SessionsService {
                 checkOutTime: session.checkOutTime ?? endedAt,
                 completedAt: session.completedAt ?? endedAt,
               }
-            : {
-                status: 'cancelled',
-                cancelReason: session.cancelReason ?? reason,
-                cancelledBy: session.cancelledBy ?? 'system',
-              },
+            : targetStatus === 'no_show'
+              ? {
+                  status: 'no_show',
+                  noShowAt: session.noShowAt ?? endedAt,
+                  cancelReason: session.cancelReason ?? reason,
+                  cancelledBy: session.cancelledBy ?? 'system',
+                }
+              : {
+                  status: 'cancelled',
+                  cancelReason: session.cancelReason ?? reason,
+                  cancelledBy: session.cancelledBy ?? 'system',
+                },
       });
-      if (targetStatus === 'cancelled' && session.requestId && this.prisma?.bookingRequest?.updateMany) {
+      if (
+        (targetStatus === 'cancelled' || targetStatus === 'no_show') &&
+        session.requestId &&
+        this.prisma?.bookingRequest?.updateMany
+      ) {
         await this.prisma.bookingRequest.updateMany({
           where: { id: session.requestId, status: { notIn: ['cancelled', 'declined', 'expired'] } },
-          data: { status: 'cancelled' },
+          data: { status: targetStatus === 'no_show' ? 'expired' : 'cancelled' },
         });
       }
       if (session.requestId) {
         const eventIso = endedAt.toISOString();
         await this.notifyCustomerBackendOfSessionUpdate(session.requestId, {
-          status: targetStatus,
+          status: targetStatus === 'no_show' ? 'cancelled' : targetStatus,
           sessionId: session.id,
           companionSessionId: session.id,
           eventTimestamp: eventIso,
@@ -201,7 +212,12 @@ export class SessionsService {
           actorId: 'system-stale-reconcile',
           endedByActorType: 'SYSTEM',
           endedByActorId: 'system-stale-reconcile',
-          sourceEvent: targetStatus === 'completed' ? 'SYSTEM_AUTO_COMPLETED_OVERDUE' : 'SYSTEM_AUTO_CANCELLED_STALE',
+          sourceEvent:
+            targetStatus === 'completed'
+              ? 'SYSTEM_AUTO_COMPLETED_OVERDUE'
+              : targetStatus === 'no_show'
+                ? 'SYSTEM_AUTO_NO_SHOW_EXPIRED'
+                : 'SYSTEM_AUTO_CANCELLED_STALE',
         }).catch(() => {});
       }
       return true;
@@ -225,8 +241,9 @@ export class SessionsService {
     return 4;
   }
 
-  private async reconcileIfStale(s: any, nowMs: number): Promise<'completed' | 'cancelled' | null> {
+  private async reconcileIfStale(s: any, nowMs: number): Promise<'completed' | 'cancelled' | 'no_show' | null> {
     const STALE_ABANDONED_MS = 2 * 60 * 60 * 1000;
+    const UNSTARTED_GRACE_MS = 15 * 60 * 1000;
     const status = String(s?.status || '').toLowerCase();
     const checkInOrCreatedMs = new Date(s?.checkInTime || s?.createdAt || 0).getTime();
     const scheduledEndMs = new Date(s?.scheduledEnd || 0).getTime();
@@ -246,14 +263,14 @@ export class SessionsService {
     }
 
     if ((status === 'upcoming' || status === 'pre_arrival') && Number.isFinite(scheduledEndMs) && scheduledEndMs > 0) {
-      if (nowMs - scheduledEndMs > STALE_ABANDONED_MS) {
+      if (nowMs > scheduledEndMs + UNSTARTED_GRACE_MS) {
         const reconciled = await this.reconcileStaleSession(
           s,
-          'cancelled',
-          new Date(scheduledEndMs + STALE_ABANDONED_MS),
-          'Scheduled session window expired',
+          'no_show',
+          new Date(scheduledEndMs + UNSTARTED_GRACE_MS),
+          'Scheduled session window expired without check-in',
         );
-        return reconciled ? 'cancelled' : null;
+        return reconciled ? 'no_show' : null;
       }
     }
 
@@ -361,14 +378,31 @@ export class SessionsService {
         companionId,
         OR: [{ id: cleanId }, { requestId: cleanId }],
       },
-      include: { request: { select: { bookingRef: true } } },
+      include: { request: { select: { bookingRef: true, paymentStatus: true, status: true } } },
     });
     if (!session) throw new NotFoundException('Session not found');
+    const reconciled = await this.reconcileIfStale(session, Date.now());
+    const effectiveStatus = String(reconciled || session.status || '').toLowerCase();
+    if (['cancelled', 'no_show', 'completed', 'disputed', 'ended_early'].includes(effectiveStatus)) {
+      throw new BadRequestException(`Digital pass is inactive because this session is ${effectiveStatus.replace('_', ' ')}.`);
+    }
+    const scheduledEndMs = new Date(session.scheduledEnd || 0).getTime();
+    if (
+      ['upcoming', 'pre_arrival'].includes(effectiveStatus) &&
+      Number.isFinite(scheduledEndMs) &&
+      scheduledEndMs > 0 &&
+      Date.now() > scheduledEndMs + 15 * 60 * 1000
+    ) {
+      throw new BadRequestException('Digital pass has expired because the scheduled session window passed.');
+    }
+    if (session.request && !this.isSessionPaid(session)) {
+      throw new BadRequestException('Digital pass is locked until the customer completes payment.');
+    }
     return {
       sessionId: session.id,
       bookingRef: resolvePublicBookingRef(session.bookingRef ?? session.request?.bookingRef),
       sessionPassCode: null,
-      status: session.status.toLowerCase(),
+      status: effectiveStatus,
       venueName: session.venueName,
       venueArea: session.venueArea,
       venueMeetingPoint: session.venueMeetingPoint,
@@ -395,6 +429,13 @@ export class SessionsService {
   // ── POST /companion/sessions/:sessionId/checkin ───────────────────────────
   async checkIn(companionId: string, sessionId: string) {
     const session = await this.findSessionOrThrow(companionId, sessionId);
+    const reconciled = await this.reconcileIfStale(session, Date.now());
+    if (reconciled === 'no_show' || reconciled === 'cancelled') {
+      throw new BadRequestException('This session window has expired and can no longer be checked in.');
+    }
+    if (['cancelled', 'no_show', 'completed', 'disputed'].includes(String(session.status || '').toLowerCase())) {
+      throw new BadRequestException(`Cannot check in because this session is ${session.status}.`);
+    }
     await this.assertBookingPaymentConfirmed(session);
     if (['checked_in', 'active', 'extending'].includes(session.status)) {
       return this.toSessionResponse(session);

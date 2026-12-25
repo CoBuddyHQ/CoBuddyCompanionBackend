@@ -460,33 +460,64 @@ export class RequestsService {
       return { success: true, cancelled: false, bookingId };
     }
 
-    if (['pending', 'counter_proposed', 'accepted'].includes(existing.status)) {
-      await this.prisma.bookingRequest.update({
-        where: { id: bookingId },
+    const activeStatuses = ['upcoming', 'pre_arrival', 'checked_in', 'active', 'extending'];
+    const cancellableRequestStatuses = ['pending', 'counter_proposed', 'accepted', 'confirmed'];
+
+    const executeCancel = async (tx: any) => {
+      if (cancellableRequestStatuses.includes(String(existing.status || '').toLowerCase())) {
+        await tx.bookingRequest.update({
+          where: { id: bookingId },
+          data: {
+            status: 'cancelled',
+            declineReason: cancelReason,
+            respondedAt: new Date(),
+          },
+        });
+      }
+
+      const affectedSessions: Array<{ id: string }> =
+        (await tx.session?.findMany?.({
+          where: {
+            OR: [{ requestId: bookingId }, { id: bookingId }],
+            status: { in: activeStatuses },
+          },
+          select: { id: true },
+        }).catch(() => [])) || [];
+
+      await tx.session.updateMany({
+        where: {
+          OR: [{ requestId: bookingId }, { id: bookingId }],
+          status: { in: activeStatuses },
+        },
         data: {
           status: 'cancelled',
-          declineReason: cancelReason,
-          respondedAt: new Date(),
+          cancelReason: cancelReason,
+          cancelledBy: 'customer',
         },
       });
+
+      return affectedSessions;
+    };
+
+    const affectedSessions =
+      typeof this.prisma.$transaction === 'function'
+        ? await this.prisma.$transaction((tx: any) => executeCancel(tx))
+        : await executeCancel(this.prisma);
+
+    const fallbackSession =
+      affectedSessions.length === 0
+        ? await this.prisma.session?.findFirst?.({
+            where: { OR: [{ requestId: bookingId }, { id: bookingId }] },
+            select: { id: true },
+          }).catch(() => null)
+        : null;
+
+    const sessionIdsToEmit = new Set<string>(
+      affectedSessions.map((s) => s.id).filter(Boolean),
+    );
+    if (fallbackSession?.id) {
+      sessionIdsToEmit.add(fallbackSession.id);
     }
-
-    await this.prisma.session.updateMany({
-      where: {
-        requestId: bookingId,
-        status: { in: ['upcoming', 'pre_arrival', 'checked_in', 'active', 'extending'] },
-      },
-      data: {
-        status: 'cancelled',
-        cancelReason: cancelReason,
-        cancelledBy: 'customer',
-      },
-    });
-
-    const syncedSession = await this.prisma.session?.findFirst?.({
-      where: { OR: [{ requestId: bookingId }, { id: bookingId }] },
-      select: { id: true },
-    }).catch(() => null);
 
     const notif = await this.prisma.notification.create({
       data: {
@@ -507,11 +538,14 @@ export class RequestsService {
       sessionId: bookingId,
       status: 'cancelled',
     });
-    if (syncedSession?.id && syncedSession.id !== bookingId) {
-      this.notificationsGateway?.emitSessionUpdated?.(existing.companionId, {
-        sessionId: syncedSession.id,
-        status: 'cancelled',
-      });
+    for (const sid of sessionIdsToEmit) {
+      if (sid !== bookingId) {
+        this.notificationsGateway?.emitSessionUpdated?.(existing.companionId, {
+          sessionId: sid,
+          requestId: bookingId,
+          status: 'cancelled',
+        });
+      }
     }
     if (notif) {
       this.notificationsGateway?.emitNotification?.(existing.companionId, notif);
@@ -522,6 +556,7 @@ export class RequestsService {
       cancelled: true,
       bookingId,
       status: 'cancelled',
+      cancelledSessionIds: Array.from(sessionIdsToEmit),
     };
   }
 

@@ -38,6 +38,48 @@ describe('session pass ownership boundary', () => {
     expect(prisma.session.update).not.toHaveBeenCalled();
   });
 
+  it('blocks digital pass on cancelled, expired, or unpaid sessions', async () => {
+    const pastEnd = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    const futureEnd = new Date(Date.now() + 2 * 60 * 60 * 1000);
+
+    const cancelledPrisma = {
+      session: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 's-cancel', companionId: 'owner', status: 'cancelled', scheduledEnd: futureEnd, category: 'coffee',
+        }),
+        update: jest.fn(),
+      },
+    };
+    await expect(new SessionsService(cancelledPrisma as any, {} as any).getSessionPass('owner', 's-cancel'))
+      .rejects.toThrow('Digital pass is inactive');
+
+    const expiredPrisma = {
+      session: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 's-expired', companionId: 'owner', status: 'upcoming', scheduledEnd: pastEnd, category: 'coffee',
+        }),
+        update: jest.fn().mockResolvedValue({ id: 's-expired', status: 'no_show' }),
+      },
+    };
+    await expect(new SessionsService(expiredPrisma as any, {} as any).getSessionPass('owner', 's-expired'))
+      .rejects.toThrow('Digital pass is inactive');
+    expect(expiredPrisma.session.update).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ status: 'no_show' }),
+    }));
+
+    const unpaidPrisma = {
+      session: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 's-unpaid', companionId: 'owner', status: 'upcoming', scheduledEnd: futureEnd,
+          category: 'coffee', request: { bookingRef: 'CB-12345678', paymentStatus: 'pending', status: 'accepted' },
+        }),
+        update: jest.fn(),
+      },
+    };
+    await expect(new SessionsService(unpaidPrisma as any, {} as any).getSessionPass('owner', 's-unpaid'))
+      .rejects.toThrow('Digital pass is locked until the customer completes payment');
+  });
+
   it('rejects session check-in and code verification for unpaid bookings even with the right code', async () => {
     const prisma = {
       session: {

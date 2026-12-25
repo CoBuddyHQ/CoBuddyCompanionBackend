@@ -196,6 +196,7 @@ export class NotificationsGateway
     companionId: string,
     session: {
       sessionId: string;
+      requestId?: string;
       status: string;
       endsAt?: string | null;
       scheduledEnd?: string | null;
