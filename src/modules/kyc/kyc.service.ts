@@ -147,6 +147,10 @@ export class KycService {
   // ─── POST /companion/application/draft ───────────────────────────────────────
   // ApplicationSavedDraftScreen — saves application progress
   async saveDraft(companionId: string, dto: { stage: string; data?: any }) {
+    const serializedData = dto.data ? JSON.stringify(dto.data) : null;
+    if (serializedData && serializedData.length > 16384) {
+      throw new BadRequestException('Draft data payload exceeds maximum size (16 KB).');
+    }
     await this.prisma.companion.update({
       where: { id: companionId },
       data: { profileStatus: 'draft' },
@@ -154,8 +158,8 @@ export class KycService {
     // Store draft stage in KYC table for now
     await this.prisma.companionKYC.upsert({
       where: { companionId },
-      update: { draftStage: dto.stage, draftData: dto.data ? JSON.stringify(dto.data) : null },
-      create: { companionId, draftStage: dto.stage },
+      update: { draftStage: dto.stage, draftData: serializedData },
+      create: { companionId, draftStage: dto.stage, draftData: serializedData },
     });
     return { success: true, onboardingStatus: await this.progressEngine.getOnboardingStatus(companionId),
       savedAt: new Date().toISOString(),
@@ -995,7 +999,7 @@ export class KycService {
     const ageCheck = computeVerifiedAgeEligibility(companion?.dateOfBirth ?? null);
 
     const providerResult = this.faceVerification
-      ? await this.faceVerification.verifyLiveSelfieLiveness(cleanUrl)
+      ? await this.faceVerification.verifyLiveSelfieLiveness(cleanUrl, companionId)
       : {
           configured: false,
           provider: 'manual_review',

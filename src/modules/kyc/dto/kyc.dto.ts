@@ -1,4 +1,4 @@
-import { IsString, IsOptional, IsDateString, IsEmail, IsBoolean, IsIn } from 'class-validator';
+import { IsString, IsOptional, IsDateString, IsEmail, IsBoolean, IsIn, IsObject, MinLength, MaxLength } from 'class-validator';
 import { Transform } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
@@ -374,4 +374,58 @@ export class VerifyLivenessSessionDto {
   @ApiProperty({ example: true, description: 'Explicit biometric capture consent.' })
   @IsBoolean()
   consentAccepted: boolean;
+}
+
+const ALLOWED_DRAFT_STAGES = [
+  'basic_details',
+  'government_id',
+  'govt_id',
+  'selfie_capture',
+  'liveness_detection',
+  'address',
+  'pan',
+  'bank',
+  'upi',
+  'emergency_contact',
+  'declaration',
+  'profile_setup',
+  'verification_hub',
+  'review',
+] as const;
+
+export class SaveDraftDto {
+  @ApiProperty({ enum: ALLOWED_DRAFT_STAGES })
+  @Transform(emptyStringToUndefined)
+  @IsString()
+  @MaxLength(64)
+  @IsIn(ALLOWED_DRAFT_STAGES)
+  stage: string;
+
+  @ApiPropertyOptional({ description: 'Optional small draft state payload (<= 16 KB JSON).' })
+  @IsOptional()
+  @IsObject()
+  data?: Record<string, unknown>;
+}
+
+export class SaveEmergencyContactDto {
+  @ApiProperty({ example: 'Rahul Sharma' })
+  @Transform(emptyStringToUndefined)
+  @IsString()
+  @MinLength(2)
+  @MaxLength(100)
+  name: string;
+
+  @ApiProperty({ example: '••••••3210' })
+  @Transform(emptyStringToUndefined)
+  @IsString()
+  @MinLength(6)
+  @MaxLength(20)
+  maskedPhone: string;
+
+  @ApiProperty({ example: 'Parent' })
+  @Transform(emptyStringToUndefined)
+  @IsString()
+  @MinLength(2)
+  @MaxLength(50)
+  relationship: string;
 }

@@ -4,7 +4,7 @@ import { KycService } from './kyc.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CurrentCompanion } from '../../common/decorators/current-companion.decorator';
 import { JwtPayload } from '../auth/strategies/jwt.strategy';
-import { BasicDetailsDto, SaveDeclarationDto, SubmitGovernmentIdDto, UpdateGovernmentIdTypeDto, SubmitSelfieDto, SaveAddressDto, SavePanDto, SaveBankDto, VerifyBankDto, SaveUpiDto, VerifyUpiDto, InitiateGovtIdDto, VerifyGovtIdOtpDto, StartDigiLockerDto, CreateLivenessSessionDto, VerifyLivenessSessionDto } from './dto/kyc.dto';
+import { BasicDetailsDto, SaveDeclarationDto, SubmitGovernmentIdDto, UpdateGovernmentIdTypeDto, SubmitSelfieDto, SaveAddressDto, SavePanDto, SaveBankDto, VerifyBankDto, SaveUpiDto, VerifyUpiDto, InitiateGovtIdDto, VerifyGovtIdOtpDto, StartDigiLockerDto, CreateLivenessSessionDto, VerifyLivenessSessionDto, SaveDraftDto, SaveEmergencyContactDto } from './dto/kyc.dto';
 
 @ApiTags('KYC')
 @ApiBearerAuth('companion-jwt')
@@ -32,7 +32,7 @@ export class KycController {
   @Post('companion/application/draft')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Save application progress as draft — ApplicationSavedDraftScreen' })
-  saveDraft(@CurrentCompanion() c: JwtPayload, @Body() dto: any) {
+  saveDraft(@CurrentCompanion() c: JwtPayload, @Body() dto: SaveDraftDto) {
     return this.kycService.saveDraft(c.sub, dto);
   }
 
@@ -172,7 +172,7 @@ export class KycController {
   @Post('companion/kyc/emergency-contact')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Save emergency contact — EmergencyContactSetupScreen' })
-  saveEmergencyContact(@CurrentCompanion() c: JwtPayload, @Body() dto: any) {
+  saveEmergencyContact(@CurrentCompanion() c: JwtPayload, @Body() dto: SaveEmergencyContactDto) {
     return this.kycService.saveEmergencyContact(c.sub, dto);
   }
 

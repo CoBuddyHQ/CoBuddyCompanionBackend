@@ -1,7 +1,8 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import * as crypto from 'crypto';
 import { existsSync, readFileSync } from 'fs';
 import { basename, join } from 'path';
+import { PrismaService } from '../../prisma/prisma.service';
 
 export type FaceLivenessStatus = 'verified' | 'retry_required' | 'manual_review';
 export type PhotoMatchItemStatus = 'matched' | 'mismatch' | 'no_face' | 'manual_review';
@@ -47,6 +48,8 @@ export class FaceVerificationService {
   private readonly logger = new Logger(FaceVerificationService.name);
   private readonly timeoutMs = 10_000;
 
+  constructor(@Optional() private readonly prisma?: PrismaService) {}
+
   private getServiceUrl(): string | null {
     const raw = process.env.FACE_MATCH_SERVICE_URL?.trim();
     if (!raw) return null;
@@ -90,9 +93,34 @@ export class FaceVerificationService {
     );
   }
 
-  private async loadSafeImageBytes(imageUrl: string): Promise<{ bytes: Buffer; mime: string; name: string } | null> {
+  private async loadSafeImageBytes(
+    imageUrl: string,
+    ownerCompanionId?: string,
+  ): Promise<{ bytes: Buffer; mime: string; name: string } | null> {
     const clean = String(imageUrl || '').trim();
     if (!clean) return null;
+
+    // Support authenticated private Companion uploads stored in PostgreSQL BYTEA
+    const privateMatch = clean.match(/^\/api\/v1\/companion\/uploads\/files\/([a-f0-9-]{36})$/i);
+    if (privateMatch && this.prisma?.uploadedFile?.findUnique) {
+      try {
+        const rec = await this.prisma.uploadedFile.findUnique({
+          where: { id: privateMatch[1] },
+          select: { companionId: true, mimeType: true, data: true, originalName: true },
+        });
+        if (!rec?.data) return null;
+        if (ownerCompanionId && rec.companionId !== ownerCompanionId) return null;
+        const mime = rec.mimeType || 'image/jpeg';
+        const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg';
+        return {
+          bytes: Buffer.from(rec.data),
+          mime,
+          name: `selfie.${ext}`,
+        };
+      } catch {
+        return null;
+      }
+    }
 
     if (clean.startsWith('/uploads/') || clean.startsWith('/api/v1/uploads/')) {
       const safeName = basename(clean);
@@ -128,11 +156,14 @@ export class FaceVerificationService {
     }
   }
 
-  private async verifyWithCashfreeFaceLiveness(imageUrl: string): Promise<SelfieLivenessResult> {
+  private async verifyWithCashfreeFaceLiveness(
+    imageUrl: string,
+    ownerCompanionId?: string,
+  ): Promise<SelfieLivenessResult> {
     const baseUrl = (process.env.CASHFREE_SECURE_ID_BASE_URL || '').trim().replace(/\/+$/, '');
     const isSandbox =
       process.env.NODE_ENV !== 'production' || /sandbox\.cashfree\.com/i.test(baseUrl);
-    const loaded = await this.loadSafeImageBytes(imageUrl);
+    const loaded = await this.loadSafeImageBytes(imageUrl, ownerCompanionId);
     if (!loaded) {
       return {
         configured: true,
@@ -274,11 +305,14 @@ export class FaceVerificationService {
     }
   }
 
-  async verifyLiveSelfieLiveness(imageUrl: string): Promise<SelfieLivenessResult> {
+  async verifyLiveSelfieLiveness(
+    imageUrl: string,
+    ownerCompanionId?: string,
+  ): Promise<SelfieLivenessResult> {
     const baseUrl = this.getServiceUrl();
     if (!baseUrl) {
       if (this.hasCashfreeConfig()) {
-        return this.verifyWithCashfreeFaceLiveness(imageUrl);
+        return this.verifyWithCashfreeFaceLiveness(imageUrl, ownerCompanionId);
       }
       return {
         configured: false,
