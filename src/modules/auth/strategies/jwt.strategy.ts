@@ -1,4 +1,4 @@
-import { Injectable, Optional, UnauthorizedException } from '@nestjs/common';
+import { Injectable, Optional, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import { PassportStrategy } from '@nestjs/passport';
 import { ExtractJwt, Strategy } from 'passport-jwt';
 import { ConfigService } from '@nestjs/config';
@@ -57,12 +57,20 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'companion-jwt') {
       throw new UnauthorizedException('Session has been invalidated. Please sign in again.');
     }
     if (payload.sid && this.prisma.refreshToken?.findUnique) {
+      let dbError = false;
       const session = await this.prisma.refreshToken
         .findUnique({
           where: { sid: payload.sid },
           select: { isRevoked: true, expiresAt: true },
         })
-        .catch(() => null);
+        .catch(() => {
+          dbError = true;
+          return null;
+        });
+      if (dbError) {
+        // Fail closed with 503 so transient DB blips never trigger a false logout (401)
+        throw new ServiceUnavailableException('Unable to verify session right now. Please retry.');
+      }
       if (!session || session.isRevoked || session.expiresAt < new Date()) {
         await this.redisService?.revokeSid(payload.sid, 1800).catch(() => {});
         throw new UnauthorizedException('Session has been logged out');

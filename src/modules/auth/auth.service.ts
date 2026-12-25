@@ -231,20 +231,36 @@ export class AuthService {
       throw new UnauthorizedException('Account is not active');
     }
 
-    // Rotate token
+    // Rotate refresh token atomically IN PLACE so the session ID (sid) stays aligned
+    // between the active refresh_tokens row and every issued access token JWT.
+    // Creating a new row with a random sid while signing the JWT with the old revoked sid
+    // caused JwtStrategy to reject the very next request with "Session has been logged out".
+    const sid = (tokenRecord as any).sid || randomUUID();
+    const refreshTokenValue = this.generateRefreshToken();
+    const refreshExpiry = new Date();
+    refreshExpiry.setDate(refreshExpiry.getDate() + 90);
+
     const consumed = await this.prisma.refreshToken.updateMany({
-      where: { id: tokenRecord.id, isRevoked: false },
-      data: { isRevoked: true },
+      where: {
+        id: tokenRecord.id,
+        token: dto.refreshToken,
+        isRevoked: false,
+      },
+      data: {
+        token: refreshTokenValue,
+        ...(!(tokenRecord as any).sid ? { sid } : {}),
+        lastActiveAt: new Date(),
+        expiresAt: refreshExpiry,
+      },
     });
     if (consumed.count !== 1) throw new UnauthorizedException('Refresh token already used');
 
-    const tokens = await this.generateTokens(
-      tokenRecord.companion,
-      tokenRecord.deviceId ?? undefined,
-      (tokenRecord as any).deviceName ?? undefined,
-      (tokenRecord as any).sid ?? undefined,
-    );
-    return tokens;
+    const { accessToken, expiresIn } = this.signAccessToken(tokenRecord.companion, sid);
+    return {
+      accessToken,
+      refreshToken: refreshTokenValue,
+      expiresIn,
+    };
   }
 
   // ── POST /auth/companion/logout ───────────────────────────────────────────
@@ -366,13 +382,7 @@ export class AuthService {
     return `${cc} ••••••${last4}`;
   }
 
-  private async generateTokens(
-    companion: any,
-    deviceId?: string,
-    deviceName?: string,
-    existingSid?: string,
-  ) {
-    const sid = existingSid || randomUUID();
+  private signAccessToken(companion: any, sid: string) {
     const tokenVersion = Number((companion as any).tokenVersion ?? 0);
     const payload: JwtPayload = {
       sub: companion.id,
@@ -388,6 +398,20 @@ export class AuthService {
       expiresIn: jwtExpiresIn as any,
     });
 
+    return {
+      accessToken,
+      expiresIn: this.parseExpiresInSeconds(jwtExpiresIn),
+    };
+  }
+
+  private async generateTokens(
+    companion: any,
+    deviceId?: string,
+    deviceName?: string,
+  ) {
+    const sid = randomUUID();
+    const { accessToken, expiresIn } = this.signAccessToken(companion, sid);
+
     const refreshTokenValue = this.generateRefreshToken();
     const refreshExpiry = new Date();
     refreshExpiry.setDate(refreshExpiry.getDate() + 90);
@@ -395,7 +419,7 @@ export class AuthService {
     await this.prisma.refreshToken.create({
       data: {
         companionId: companion.id,
-        sid: existingSid ? randomUUID() : sid,
+        sid,
         token: refreshTokenValue,
         deviceId: deviceId ?? null,
         deviceName: deviceName ?? null,
@@ -407,7 +431,7 @@ export class AuthService {
     return {
       accessToken,
       refreshToken: refreshTokenValue,
-      expiresIn: this.parseExpiresInSeconds(jwtExpiresIn),
+      expiresIn,
     };
   }
 

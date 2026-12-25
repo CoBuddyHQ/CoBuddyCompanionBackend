@@ -89,12 +89,20 @@ export class NotificationsGateway
         return;
       }
       if (this.prisma?.companion?.findUnique) {
+        let companionDbError = false;
         const companion = await this.prisma.companion
           .findUnique({
             where: { id: companionId },
             select: { accountStatus: true, deletedAt: true, tokenVersion: true },
           })
-          .catch(() => null);
+          .catch(() => {
+            companionDbError = true;
+            return null;
+          });
+        if (companionDbError) {
+          client.disconnect();
+          return;
+        }
         if (!companion || companion.deletedAt || companion.accountStatus !== 'active') {
           client.emit('session_revoked', { reason: 'account_inactive', sid, all: true });
           client.disconnect();
@@ -107,9 +115,18 @@ export class NotificationsGateway
         }
       }
       if (sid && this.prisma?.refreshToken?.findUnique) {
+        let sessionDbError = false;
         const sess = await this.prisma.refreshToken
           .findUnique({ where: { sid }, select: { isRevoked: true, expiresAt: true } })
-          .catch(() => null);
+          .catch(() => {
+            sessionDbError = true;
+            return null;
+          });
+        if (sessionDbError) {
+          // Disconnect without emitting session_revoked so transient DB errors don't log users out
+          client.disconnect();
+          return;
+        }
         if (!sess || sess.isRevoked || sess.expiresAt < new Date()) {
           client.emit('session_revoked', { reason: 'session_revoked', sid, all: false });
           client.disconnect();
