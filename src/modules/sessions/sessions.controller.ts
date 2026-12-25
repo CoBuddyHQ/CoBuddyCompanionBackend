@@ -30,6 +30,14 @@ class EndEarlyDto {
   @ApiPropertyOptional()
   @IsOptional() @IsString()
   reason?: string;
+
+  @ApiPropertyOptional({ enum: ['voluntary', 'safety_emergency', 'customer_request', 'mutual_agreement'] })
+  @IsOptional() @IsString()
+  endCategory?: 'voluntary' | 'safety_emergency' | 'customer_request' | 'mutual_agreement';
+
+  @ApiPropertyOptional()
+  @IsOptional() @IsString()
+  details?: string;
 }
 
 class CancelSessionDto {
@@ -251,7 +259,7 @@ export class SessionsController {
     @Param('sessionId') sessionId: string,
     @Body() dto: EndEarlyDto,
   ) {
-    return this.sessionsService.endEarly(c.sub, sessionId, dto.reason);
+    return this.sessionsService.endEarly(c.sub, sessionId, dto.reason, dto.endCategory, dto.details);
   }
 
   /** POST /companion/sessions/:sessionId/cancel — Endpoints.SESSIONS.CANCEL */

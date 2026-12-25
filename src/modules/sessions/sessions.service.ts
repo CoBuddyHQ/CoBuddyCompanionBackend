@@ -782,80 +782,209 @@ export class SessionsService {
     }
   }
 
+  private classifyEarlyEndCategory(
+    reason?: string,
+    explicitCategory?: string,
+  ): 'voluntary' | 'safety_emergency' | 'customer_request' | 'mutual_agreement' {
+    const allowed = ['voluntary', 'safety_emergency', 'customer_request', 'mutual_agreement'];
+    if (explicitCategory && allowed.includes(explicitCategory)) {
+      return explicitCategory as any;
+    }
+    const text = String(reason || '').toLowerCase();
+    if (/safety|emergenc|unsafe|harass|threat|assault|danger|medical|sos/.test(text)) {
+      return 'safety_emergency';
+    }
+    if (/customer[_\s-]*request|client[_\s-]*request|customer[_\s-]*asked|client[_\s-]*asked/.test(text)) {
+      return 'customer_request';
+    }
+    if (/mutual/.test(text)) {
+      return 'mutual_agreement';
+    }
+    return 'voluntary';
+  }
+
+  private async holdUnpaidEarningsForSession(sessionId: string) {
+    try {
+      await this.prisma.earningsTransaction?.updateMany?.({
+        where: {
+          sessionId,
+          status: { in: ['pending_review', 'approved', 'payout_eligible'] },
+        },
+        data: { status: 'on_hold' },
+      });
+    } catch {
+      // Non-fatal defensive hold
+    }
+  }
+
   // ── POST /companion/sessions/:sessionId/end-early ─────────────────────────
-  async endEarly(companionId: string, sessionId: string, reason?: string) {
+  async endEarly(
+    companionId: string,
+    sessionId: string,
+    reason?: string,
+    endCategory?: 'voluntary' | 'safety_emergency' | 'customer_request' | 'mutual_agreement',
+    details?: string,
+  ) {
     const session = await this.findSessionOrThrow(companionId, sessionId);
-    if (session.status === 'completed') {
+    // Idempotent repeated tap guard: terminal states never trigger duplicate earnings or refunds.
+    if (['cancelled', 'disputed', 'completed'].includes(session.status)) {
       return this.toSessionResponse(session);
     }
     if (!['active', 'extending'].includes(session.status)) {
       throw new BadRequestException('No active session');
     }
 
-    const confirmed = Number(session.estimatedTotal);
-    const updated = await this.prisma.session.update({
-      where: { id: session.id, status: session.status },
-      data: {
-        status: 'completed',
-        checkOutTime: new Date(),
-        completedAt: new Date(),
-        confirmedEarning: confirmed,
-        notes: reason ? `Early end: ${reason}` : 'Session ended early by companion',
-      },
-    });
+    const category = this.classifyEarlyEndCategory(reason, endCategory);
+    const isVoluntary = category === 'voluntary';
+    const targetStatus = isVoluntary ? 'cancelled' : 'disputed';
+    const now = new Date();
+    const baseReason = String(reason || (isVoluntary ? 'Voluntary early end' : category)).trim();
+    const fullReason = details?.trim() ? `${baseReason}: ${details.trim().slice(0, 400)}` : baseReason;
 
-    await this._finalizeEarnings(companionId, session.id, confirmed, session);
-    void this.expireOpenExtensionsForSession(updated, reason || 'early_end').catch(() => {});
+    // Atomic conditional transition prevents concurrent double-tap races.
+    let updated: any;
+    if (typeof this.prisma.session.updateMany === 'function') {
+      const claim = await this.prisma.session.updateMany({
+        where: { id: session.id, status: { in: ['active', 'extending'] } },
+        data: {
+          status: targetStatus,
+          checkOutTime: now,
+          completedAt: now,
+          confirmedEarning: 0,
+          cancelledBy: 'companion',
+          cancelReason: fullReason,
+          notes: isVoluntary
+            ? `Voluntary early end (${fullReason}) — ₹0 earning, payout blocked, 100% customer refund initiated.`
+            : `Early end settlement review (${category}: ${fullReason}) — payout on hold pending Admin review.`,
+        } as any,
+      });
+      if (!claim.count) {
+        const latest = await this.findSessionOrThrow(companionId, sessionId);
+        return this.toSessionResponse(latest);
+      }
+      updated = await this.prisma.session.findUnique({ where: { id: session.id } });
+    } else {
+      updated = await this.prisma.session.update({
+        where: { id: session.id, status: session.status },
+        data: {
+          status: targetStatus,
+          checkOutTime: now,
+          completedAt: now,
+          confirmedEarning: 0,
+          cancelledBy: 'companion',
+          cancelReason: fullReason,
+          notes: isVoluntary
+            ? `Voluntary early end (${fullReason}) — ₹0 earning, payout blocked, 100% customer refund initiated.`
+            : `Early end settlement review (${category}: ${fullReason}) — payout on hold pending Admin review.`,
+        } as any,
+      });
+    }
 
-    // S2S cross-backend sync to Customer Backend (early end)
+    // NEVER credit estimatedTotal or finalize ordinary earnings on voluntary cancel or unreviewed early end.
+    await this.holdUnpaidEarningsForSession(session.id);
+
+    await this.createNotification(
+      companionId,
+      'session',
+      isVoluntary ? 'Session Ended Early — ₹0 Earning' : 'Early End Recorded — Settlement Review',
+      isVoluntary
+        ? 'You ended this session voluntarily. The customer will receive a full refund and your earning for this session is ₹0 (payout blocked).'
+        : category === 'safety_emergency'
+          ? 'Your safety comes first. Immediate exit recorded and sent for separate settlement review.'
+          : 'Your early end reason has been recorded for separate settlement review. Payout is held until review completes.',
+      { sessionId: session.id, endCategory: category },
+    );
+
+    void this.expireOpenExtensionsForSession(
+      updated,
+      isVoluntary ? 'early_end_voluntary' : `early_end_${category}`,
+    ).catch(() => {});
+
+    // S2S cross-backend sync to Customer Backend
     if (session.requestId) {
-      const endedIso = (updated.checkOutTime || updated.completedAt || new Date()).toISOString();
+      const endedIso = now.toISOString();
       await this.notifyCustomerBackendOfSessionUpdate(session.requestId, {
-        status: 'completed',
+        status: targetStatus,
         sessionId: session.id,
         companionSessionId: session.id,
-        startedAt: (updated.checkInTime || session.scheduledStart)?.toISOString?.(),
+        startedAt: (updated?.checkInTime || session.scheduledStart)?.toISOString?.(),
         endedAt: endedIso,
         eventTimestamp: endedIso,
         actorType: 'COMPANION',
         actorId: companionId,
         endedByActorType: 'COMPANION',
         endedByActorId: companionId,
-        reason: reason || 'early_end',
-        sourceEvent: 'COMPANION_ENDED_EARLY',
-      }).catch(() => this.logger.warn('Failed to sync session completion to Customer Backend.'));
+        reason: fullReason,
+        endCategory: category,
+        companionEarnings: 0,
+        sourceEvent: isVoluntary
+          ? 'COMPANION_ENDED_EARLY_VOLUNTARY'
+          : 'COMPANION_ENDED_EARLY_REVIEW',
+      }).catch(() => this.logger.warn('Failed to sync early end to Customer Backend.'));
     }
     this.notifyAdminLocationStop(session.requestId || session.id, companionId, 'session_ended_early').catch(() => {});
 
-    return this.toSessionResponse(updated);
+    return {
+      ...this.toSessionResponse(updated),
+      endCategory: category,
+      confirmedEarning: 0,
+      payoutBlocked: true,
+      customerRefundMode: isVoluntary ? 'full_refund_100' : 'settlement_review',
+    };
   }
 
   // ── POST /companion/sessions/:sessionId/cancel ────────────────────────────
   async cancelSession(companionId: string, sessionId: string, reason: string, details?: string) {
     const session = await this.findSessionOrThrow(companionId, sessionId);
-    if (session.status === 'cancelled') {
+    if (session.status === 'cancelled' || session.status === 'disputed') {
       return this.toSessionResponse(session);
     }
     this.guardTransition(session.status, 'cancelled');
 
+    const category = this.classifyEarlyEndCategory(reason);
+    const isVoluntary = category === 'voluntary';
     const cancelReasonFull = details ? `${reason}: ${details}` : reason;
-    const updated = await this.prisma.session.update({
-      where: { id: session.id },
-      data: {
-        status: 'cancelled',
-        cancelReason: cancelReasonFull,
-        cancelledBy: 'companion',
-      },
-    });
+
+    let updated: any;
+    if (typeof this.prisma.session.updateMany === 'function') {
+      const claim = await this.prisma.session.updateMany({
+        where: { id: session.id, status: { notIn: ['cancelled', 'completed', 'disputed'] } },
+        data: {
+          status: 'cancelled',
+          confirmedEarning: 0,
+          cancelReason: cancelReasonFull,
+          cancelledBy: 'companion',
+        } as any,
+      });
+      if (!claim.count) {
+        const latest = await this.findSessionOrThrow(companionId, sessionId);
+        return this.toSessionResponse(latest);
+      }
+      updated = await this.prisma.session.findUnique({ where: { id: session.id } });
+    } else {
+      updated = await this.prisma.session.update({
+        where: { id: session.id },
+        data: {
+          status: 'cancelled',
+          confirmedEarning: 0,
+          cancelReason: cancelReasonFull,
+          cancelledBy: 'companion',
+        } as any,
+      });
+    }
+
+    await this.holdUnpaidEarningsForSession(session.id);
 
     await this.createNotification(
       companionId, 'session',
-      'Session Cancelled',
-      `Your session with ${session.customerInitials} has been cancelled. Reason: ${reason}`,
-      { sessionId: session.id },
+      isVoluntary ? 'Session Cancelled — ₹0 Earning' : 'Session Cancelled — Review Recorded',
+      isVoluntary
+        ? `Your session with ${session.customerInitials} was cancelled. Customer receives a 100% refund and your earning is ₹0.`
+        : `Your session with ${session.customerInitials} was cancelled (${category}) and routed for separate settlement review.`,
+      { sessionId: session.id, endCategory: category },
     );
 
-    this.logger.log(`Session ${session.id} cancelled by companion ${companionId}`);
+    this.logger.log(`Session ${session.id} cancelled by companion ${companionId} (category=${category})`);
     void this.expireOpenExtensionsForSession(updated, 'session_cancelled').catch(() => {});
 
     // S2S cross-backend sync to Customer Backend
@@ -864,6 +993,8 @@ export class SessionsService {
       await this.notifyCustomerBackendOfSessionUpdate(session.requestId, {
         status: 'cancelled',
         reason: cancelReasonFull,
+        endCategory: category,
+        companionEarnings: 0,
         sessionId: session.id,
         companionSessionId: session.id,
         endedAt: endedIso,
@@ -872,12 +1003,18 @@ export class SessionsService {
         actorId: companionId,
         endedByActorType: 'COMPANION',
         endedByActorId: companionId,
-        sourceEvent: 'COMPANION_CANCELLED_SESSION',
+        sourceEvent: isVoluntary ? 'COMPANION_CANCELLED_SESSION' : 'COMPANION_CANCELLED_REVIEW',
       }).catch(() => this.logger.warn('Failed to sync session cancellation to Customer Backend.'));
     }
     this.notifyAdminLocationStop(session.requestId || session.id, companionId, 'session_cancelled').catch(() => {});
 
-    return this.toSessionResponse(updated);
+    return {
+      ...this.toSessionResponse(updated),
+      endCategory: category,
+      confirmedEarning: 0,
+      payoutBlocked: true,
+      customerRefundMode: isVoluntary ? 'full_refund_100' : 'settlement_review',
+    };
   }
 
   // ── GET /companion/sessions/:sessionId/cancellation-status ────────────────
