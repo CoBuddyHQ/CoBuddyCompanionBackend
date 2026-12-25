@@ -483,3 +483,11 @@ npm run lint
 
 * **Deployed**: `121d7bc` (run `51755412514` **success**, live `/health` `200`, `GET /api/v1/companion/profile/change-requests` & `POST /api/v1/internal/profile-change-requests/test/decision` verified `401`). Added `ProfileChangeRequest` (`profile_change_requests`), `POST/GET /companion/profile/change-requests`, and `POST /internal/profile-change-requests/:id/decision`.
 * **Paired Releases**: [Companion v1.0.124](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.124) (`51755439835`, ARM64 `58.02 MB` / x86_64 `63.29 MB` / Universal `165.66 MB`) · [Customer v1.0.64](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.64) (`51755430993`, ARM64 `56.43 MB` / x86_64 `61.85 MB` / Universal `162.33 MB`).
+
+---
+
+## 26. December 25, 2026 (Batch 17) — Free Razorpay IFSC Lookup, Fail-Closed Bank Verification & MSG91 Env Fix
+
+* **Updated (`2b13a2b`, deploy `51763215719`)**: Added `IfscLookupService` (`https://ifsc.razorpay.com/{IFSC}`, 24h capped cache) + `GET /api/v1/companion/kyc/ifsc/:ifsc` and integrated into `saveBank()` (existence-only — never sets `bankVerified=true`). Removed fake `local_sandbox` `sandbox_verified` paths from `saveBank()` and `verifyBank()` so unconfigured Cashfree fails closed. Aligned MSG91 sender env names (`MSG91_AUTH_KEY`/`MSG91_AUTHKEY` & `MSG91_OTP_TEMPLATE_ID`/`MSG91_TEMPLATE_ID`).
+* **Tests**: `47/47` suites (`261/261` tests) **PASS**, `tsc=0`, `nest build=0`.
+* **Paired Releases**: [Companion v1.0.125](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.125) (`51760615699`, ARM64 `58.03 MB` / x86_64 `63.29 MB` / Universal `165.66 MB`) · [Customer v1.0.65](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.65) (`51760605682`, ARM64 `56.59 MB` / x86_64 `62.01 MB` / Universal `162.49 MB`).
