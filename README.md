@@ -451,3 +451,12 @@ npm run lint
 
 - **Appearance (Light / Dark / System Default)**: Both Customer and Companion apps now persist a 3-mode theme preference (`light`, `dark`, `system`) across restarts and account sessions, reacting immediately to OS theme changes via `Appearance.addChangeListener`. Replaced hardcoded dark-only colors in `GitHubUpdatePrompt`, `LiveBookingMapCard` (plus dark/light CartoDB tiles), and Companion `ActiveSessionScreen`. Added optional `CoBuddySystemUi` Android system-bar sync (takes effect on rebuilt APKs).
 - **Companion Identity & KYC Status Screen**: `Profile > More > Identity Verification (KYC)` now opens a read-only `IdentityVerificationStatusScreen` backed by `kycSummary` in `GET /companion/kyc/status` — showing separate statuses for Aadhaar/Govt ID, Selfie/Liveness, PAN, Bank payout, and UPI payout, masked details only, sandbox/demo badge, rejection reason + resubmit, remaining steps, and retry on network errors (never auto-restarts KYC when verified).
+
+
+---
+
+## 22. December 25, 2026 (Batches 8–12) — Bank Security, 30-Min Presence, Session Guards & Private Selfie Liveness
+
+* **Releases**: [Companion v1.0.119](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.119) (`c31a327`, run `51734191096` **success**, ARM64 `58.02 MB` / x86_64 `63.29 MB` / Universal `165.65 MB`) · [Customer v1.0.57](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.57) (`bbdc1be`, run `51734181268` **success**, ARM64 `56.39 MB` / x86_64 `61.82 MB` / Universal `162.29 MB`).
+* **Azure Deploys**: Companion BE `82d574f` (`51736797018`, **success**), Customer BE `4fa559b` (`51734873387`, **success**), Admin `8ef4522` (`51734161851` deploy + `51734161808` Verify **success**).
+* **Changes**: 30-minute race-free Companion presence + `expireStalePresences` cron + Admin/Customer presence sync (`id: companionId`), strict positive bank name-match allowlist + SHA-256 account binding + bank reset on edit + mandatory Admin approval gate before live payouts, typed availability/draft/emergency DTOs, extension expiry cron, check-in 30-min window & cancel guard, consent-required live location with per-role ping tracking, fail-closed prod JWT secret checks, and `FaceVerificationService` PostgreSQL `BYTEA` loading for private `/api/v1/companion/uploads/files/<uuid>` selfies.
