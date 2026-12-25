@@ -428,5 +428,95 @@ describe('InternalService companion reactivation boundary', () => {
     ]);
     expect(result.companions[0].approximateDistanceKm).toBe(0.5);
     expect(result.companions[0].distanceLabel).toBe('~0.5 km away');
+    expect(result.companions[0].distanceSource).toBe('service_area_center');
+  });
+
+  it('prefers fresh consented live GPS over serviceCenter and falls back when stale, and honors acceptScheduledBookings=false', async () => {
+    const prisma = {
+      companion: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'fresh-gps-comp',
+            displayName: 'Fresh GPS',
+            accountStatus: 'active',
+            verificationStatus: 'approved',
+            isOnline: true,
+            isAvailable: true,
+            lastActiveAt: new Date(),
+            hourlyRate: 700,
+            travelRadius: 10,
+            workPreferences: {
+              serviceCenter: { latitude: 19.076, longitude: 72.8777, label: 'Mumbai' },
+              liveLocation: {
+                latitude: 23.26,
+                longitude: 77.4126,
+                updatedAt: new Date().toISOString(),
+                consentGranted: true,
+              },
+            },
+            settings: { showInSearch: true },
+            categories: [],
+            languages: [],
+            serviceAreas: [],
+            galleryPhotos: [],
+            weeklySchedules: [],
+          },
+          {
+            id: 'stale-gps-comp',
+            displayName: 'Stale GPS',
+            accountStatus: 'active',
+            verificationStatus: 'approved',
+            isOnline: true,
+            isAvailable: true,
+            lastActiveAt: new Date(),
+            hourlyRate: 700,
+            travelRadius: 10,
+            workPreferences: {
+              serviceCenter: { latitude: 23.261, longitude: 77.413, label: 'Bhopal' },
+              liveLocation: {
+                latitude: 19.076,
+                longitude: 72.8777,
+                updatedAt: new Date(Date.now() - 40 * 60_000).toISOString(),
+                consentGranted: true,
+              },
+            },
+            settings: { showInSearch: true },
+            categories: [],
+            languages: [],
+            serviceAreas: [],
+            galleryPhotos: [],
+            weeklySchedules: [],
+          },
+          {
+            id: 'sched-paused',
+            displayName: 'Paused Scheduled',
+            accountStatus: 'active',
+            verificationStatus: 'approved',
+            isOnline: false,
+            isAvailable: false,
+            hourlyRate: 700,
+            workPreferences: { acceptScheduledBookings: false },
+            settings: { showInSearch: true },
+            categories: [],
+            languages: [],
+            serviceAreas: [],
+            galleryPhotos: [],
+            weeklySchedules: [],
+          },
+        ]),
+        count: jest.fn().mockResolvedValue(3),
+      },
+    };
+    const service = new InternalService(prisma as any, {} as any);
+    const liveRes = await service.getCompanions({
+      bookingMode: 'book_now',
+      lat: 23.2599,
+      lng: 77.4126,
+    });
+    expect(liveRes.companions.find((c: any) => c.id === 'fresh-gps-comp')?.distanceSource).toBe('live_gps');
+    expect(liveRes.companions.find((c: any) => c.id === 'stale-gps-comp')?.distanceSource).toBe('service_area_center');
+
+    const schedRes = await service.getCompanions({ bookingMode: 'scheduled' });
+    expect(schedRes.companions.map((c: any) => c.id)).not.toContain('sched-paused');
   });
 });

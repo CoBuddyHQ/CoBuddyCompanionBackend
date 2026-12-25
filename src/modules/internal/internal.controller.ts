@@ -5,10 +5,12 @@ import {
   Param,
   Query,
   Body,
+  Res,
   HttpCode,
   HttpStatus,
   UseGuards,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import { ApiTags, ApiOperation, ApiResponse, ApiHeader } from '@nestjs/swagger';
 import { InternalServiceGuard } from '../../common/guards/internal-service.guard';
 import { InternalService } from './internal.service';
@@ -44,6 +46,24 @@ export class InternalController {
   @ApiResponse({ status: 200, description: 'Safe minimal identity record' })
   async getCompanionIdentity(@Param('id') id: string) {
     return this.internalService.getCompanionIdentity(id);
+  }
+
+  @Get('companions/:id/review-evidence')
+  @ApiOperation({ summary: 'Internal S2S complete live review evidence bundle for Admin KYC/profile review' })
+  @ApiHeader({ name: 'X-Internal-Service-Key', required: true })
+  async getCompanionReviewEvidence(@Param('id') id: string) {
+    return this.internalService.getCompanionReviewEvidence(id);
+  }
+
+  @Get('companions/:id/private-media/:fileId')
+  @ApiOperation({ summary: 'Internal S2S stream of private companion KYC media (no-store, Admin proxy only)' })
+  @ApiHeader({ name: 'X-Internal-Service-Key', required: true })
+  async streamCompanionPrivateMedia(
+    @Param('id') id: string,
+    @Param('fileId') fileId: string,
+    @Res() res: Response,
+  ) {
+    return this.internalService.streamCompanionPrivateMedia(id, fileId, res);
   }
 
   @Get('companions/:id/availability')
@@ -136,7 +156,7 @@ export class InternalController {
   @ApiHeader({ name: 'X-Internal-Service-Key', required: true })
   async updateVerificationDecision(
     @Param('id') companionId: string,
-    @Body() body: { status: 'approved' | 'rejected'; reason?: string },
+    @Body() body: { status: 'approved' | 'rejected' | 'resubmit_required' | 'REQUEST_RESUBMISSION'; reason?: string },
   ) {
     return this.internalService.updateVerificationDecision(companionId, body);
   }

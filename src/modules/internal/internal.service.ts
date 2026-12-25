@@ -1,4 +1,7 @@
 import { Injectable, NotFoundException, Logger, BadRequestException, ServiceUnavailableException, Inject, forwardRef, Optional } from '@nestjs/common';
+import * as fs from 'fs';
+import * as path from 'path';
+import type { Response } from 'express';
 import { PrismaService } from '../../prisma/prisma.service';
 import { InternalCompanionQueryDto } from './dto/internal.dto';
 import { NotificationsGateway } from '../notifications/notifications.gateway';
@@ -232,9 +235,14 @@ export class InternalService {
 
     const searchable = companions.filter((c: any) => {
       if (c?.settings?.showInSearch === false) return false;
-      if (isScheduledMode && c?.vacationMode?.enabled === true) {
-        const hasBoundedDates = Boolean(c.vacationMode?.awayFrom && c.vacationMode?.returnOn);
-        if (!hasBoundedDates) return false;
+      if (isScheduledMode) {
+        if (c?.workPreferences && typeof c.workPreferences === 'object' && (c.workPreferences as any).acceptScheduledBookings === false) {
+          return false;
+        }
+        if (c?.vacationMode?.enabled === true) {
+          const hasBoundedDates = Boolean(c.vacationMode?.awayFrom && c.vacationMode?.returnOn);
+          if (!hasBoundedDates) return false;
+        }
       }
       return true;
     });
@@ -819,12 +827,31 @@ export class InternalService {
 
     const unavailableReason = getCompanionUnavailableReason(c);
     const onlineNow = unavailableReason === null;
+    const wp =
+      c.workPreferences && typeof c.workPreferences === 'object' && !Array.isArray(c.workPreferences)
+        ? (c.workPreferences as Record<string, any>)
+        : {};
     const indefiniteVacation =
       c.vacationMode?.enabled === true && (!c.vacationMode?.awayFrom || !c.vacationMode?.returnOn);
     const acceptsScheduled =
       (c.accountStatus === undefined || c.accountStatus === null || c.accountStatus === 'active') &&
       (c.verificationStatus === undefined || c.verificationStatus === null || c.verificationStatus === 'approved') &&
-      !indefiniteVacation;
+      !indefiniteVacation &&
+      wp.acceptScheduledBookings !== false;
+    const liveLoc = wp.liveLocation;
+    const liveLocMs = liveLoc?.updatedAt ? new Date(liveLoc.updatedAt).getTime() : NaN;
+    const hasFreshLiveGps =
+      onlineNow &&
+      liveLoc?.consentGranted === true &&
+      typeof liveLoc?.latitude === 'number' &&
+      typeof liveLoc?.longitude === 'number' &&
+      Number.isFinite(liveLocMs) &&
+      Date.now() - liveLocMs < 30 * 60_000;
+    const distSourceCoords = hasFreshLiveGps
+      ? { lat: Number(liveLoc.latitude), lng: Number(liveLoc.longitude), source: 'live_gps' as const }
+      : typeof wp.serviceCenter?.latitude === 'number' && typeof wp.serviceCenter?.longitude === 'number'
+        ? { lat: Number(wp.serviceCenter.latitude), lng: Number(wp.serviceCenter.longitude), source: 'service_area_center' as const }
+        : null;
     const lastActive = onlineNow
       ? 'Online'
       : unavailableReason === 'vacation_mode'
@@ -880,17 +907,13 @@ export class InternalService {
           ? (c.workPreferences as any).serviceCenter.label
           : null,
       serviceCenter: null,
-      ...(customerCoords &&
-      c.workPreferences &&
-      typeof c.workPreferences === 'object' &&
-      typeof (c.workPreferences as any).serviceCenter?.latitude === 'number' &&
-      typeof (c.workPreferences as any).serviceCenter?.longitude === 'number'
+      ...(customerCoords && distSourceCoords
         ? (() => {
             const rawDistKm = this.calculateHaversineKm(
               customerCoords.lat,
               customerCoords.lng,
-              Number((c.workPreferences as any).serviceCenter.latitude),
-              Number((c.workPreferences as any).serviceCenter.longitude),
+              distSourceCoords.lat,
+              distSourceCoords.lng,
             );
             // Privacy P0: round public discovery distance to 0.5 km steps to prevent triangulation.
             const approxKm = Math.max(0.5, Math.round(rawDistKm * 2) / 2);
@@ -899,6 +922,7 @@ export class InternalService {
               approximateDistanceKm: approxKm,
               distance: `~${approxKm} km away`,
               distanceLabel: `~${approxKm} km away`,
+              distanceSource: distSourceCoords.source,
             };
           })()
         : {}),
@@ -1377,13 +1401,276 @@ export class InternalService {
     return { success: true, transactionId: tx.id, amount };
   }
 
-  // ── S2S: Admin Verification Decision (Approve / Reject) ──
-  async updateVerificationDecision(companionId: string, payload: { status: 'approved' | 'rejected'; reason?: string }) {
+  private maskPhone(phone?: string | null): string | null {
+    const clean = String(phone || '').trim();
+    if (!clean) return null;
+    const digits = clean.replace(/\D/g, '');
+    return digits.length < 4 ? '••••' : `••••••${digits.slice(-4)}`;
+  }
+
+  private maskEmail(email?: string | null): string | null {
+    const clean = String(email || '').trim();
+    const at = clean.indexOf('@');
+    if (at <= 0) return null;
+    return `${clean[0]}•••${clean.slice(at)}`;
+  }
+
+  private extractPrivateFileId(url?: string | null): string | null {
+    const clean = String(url || '').trim();
+    const match = clean.match(/\/uploads\/files\/([^/?#]+)$/);
+    return match ? match[1] : null;
+  }
+
+  async getCompanionReviewEvidence(companionId: string) {
+    const c: any = await this.prisma.companion.findUnique({
+      where: { id: companionId },
+      include: {
+        serviceAreas: true,
+        categories: true,
+        languages: true,
+        galleryPhotos: { orderBy: { sortOrder: 'asc' } },
+        kyc: true,
+        vacationMode: true,
+        settings: { select: { showAge: true, showInSearch: true } },
+      },
+    });
+    if (!c) {
+      throw new NotFoundException('Companion not found');
+    }
+
+    const profileChanges = this.prisma.profileChangeRequest?.findMany
+      ? await this.prisma.profileChangeRequest
+          .findMany({
+            where: { applicantType: 'COMPANION', applicantId: companionId },
+            orderBy: { createdAt: 'desc' },
+            take: 10,
+          })
+          .catch(() => [])
+      : [];
+
+    const kyc = c.kyc || null;
+    const consents =
+      kyc?.declarationConsents && typeof kyc.declarationConsents === 'object' && !Array.isArray(kyc.declarationConsents)
+        ? (kyc.declarationConsents as Record<string, any>)
+        : {};
+    const dl = consents.digilocker || null;
+    const govtSandbox = consents.govtIdSandbox || null;
+    const bankMeta = consents.bankVerification || null;
+    const upiMeta = consents.upiVerification || null;
+    const isSandbox = Boolean(
+      dl?.isSandbox ||
+        String(dl?.environment || '').toLowerCase() === 'sandbox' ||
+        govtSandbox?.isSandbox ||
+        bankMeta?.isSandbox,
+    );
+
+    const wp = c.workPreferences && typeof c.workPreferences === 'object' && !Array.isArray(c.workPreferences)
+      ? (c.workPreferences as Record<string, any>)
+      : {};
+    const sc = wp.serviceCenter || null;
+    const lastActiveMs = c.lastActiveAt ? new Date(c.lastActiveAt).getTime() : 0;
+    const onlineNow = isCompanionCurrentlyOnline(c);
+
+    const dobIso = c.dateOfBirth ? new Date(c.dateOfBirth).toISOString().slice(0, 10) : null;
+    let age: number | null = null;
+    if (c.dateOfBirth) {
+      const dobDate = new Date(c.dateOfBirth);
+      if (Number.isFinite(dobDate.getTime())) {
+        const diffMs = Date.now() - dobDate.getTime();
+        age = Math.floor(diffMs / (365.25 * 24 * 60 * 60 * 1000));
+      }
+    }
+
+    const frontFileId = this.extractPrivateFileId(kyc?.identityDocumentUrl);
+    const backFileId = this.extractPrivateFileId(kyc?.identityDocumentBackUrl);
+    const selfieFileId = this.extractPrivateFileId(kyc?.selfieImageUrl);
+    const selfieVideoFileId = this.extractPrivateFileId(kyc?.selfieVideoUrl);
+    const addressFileId = this.extractPrivateFileId(kyc?.addressDocumentUrl);
+    const policeFileId = this.extractPrivateFileId(kyc?.policeVerificationUrl);
+
+    return {
+      applicantType: 'COMPANION',
+      identity: {
+        id: c.id,
+        name: c.displayName || null,
+        maskedPhone: this.maskPhone(c.phone),
+        maskedEmail: this.maskEmail(c.email),
+        city: c.city || null,
+        dob: dobIso,
+        age,
+        is18Plus: age !== null ? age >= 18 : null,
+        gender: c.gender || null,
+        accountStatus: c.accountStatus,
+        profileStatus: c.profileStatus,
+        verificationStatus: c.verificationStatus,
+        createdAt: c.createdAt,
+        updatedAt: c.updatedAt,
+        submittedAt: kyc?.submittedAt || null,
+      },
+      profile: {
+        photoUrl: c.photoUrl || null,
+        galleryPhotos: (c.galleryPhotos || []).map((p: any) => ({
+          id: p.id,
+          url: p.url,
+          sortOrder: p.sortOrder,
+          moderationStatus: p.moderationStatus || 'pending',
+        })),
+        bio: c.bio || null,
+        tagline: c.tagline || null,
+        categories: (c.categories || []).map((cat: any) => cat.category),
+        languages: (c.languages || []).map((l: any) => ({ language: l.language, proficiency: l.proficiency || null })),
+        serviceAreas: (c.serviceAreas || []).map((sa: any) => ({ id: sa.id, area: sa.area, city: sa.city })),
+        hourlyRate: c.hourlyRate !== null && c.hourlyRate !== undefined ? Number(c.hourlyRate) : null,
+        sessionDuration: c.sessionDuration ?? null,
+        travelRadius: c.travelRadius ?? null,
+        willingToTravel: Boolean(c.willingToTravel),
+        boundariesAccepted: Boolean(c.boundariesAccepted),
+        isOnline: onlineNow,
+        isAvailable: Boolean(c.isAvailable),
+        lastActiveAt: c.lastActiveAt || null,
+        vacationMode: c.vacationMode || null,
+      },
+      kyc: {
+        status: c.verificationStatus || 'not_started',
+        docType: kyc?.identityDocumentType || null,
+        maskedDocNumber: kyc?.maskedIdentityNumber || (kyc?.maskedPan ? `PAN ${kyc.maskedPan}` : null),
+        legalName: [kyc?.legalFirstName, kyc?.legalLastName].filter(Boolean).join(' ') || null,
+        provider: dl?.provider || (govtSandbox ? 'SANDBOX_FIXTURE' : kyc?.identityDocumentUrl ? 'MANUAL_UPLOAD' : null),
+        environment: dl?.environment || (govtSandbox ? 'sandbox' : null),
+        isSandbox,
+        verificationId: dl?.verificationId || null,
+        referenceId: dl?.referenceId || govtSandbox?.referenceId || null,
+        documentFetched: Boolean(dl?.documentFetched),
+        photoFetched: Boolean(dl?.photoFetched),
+        submittedAt: kyc?.submittedAt || null,
+        verifiedAt: kyc?.approvedAt || null,
+        rejectedAt: kyc?.rejectedAt || null,
+        rejectionReason: kyc?.rejectionReason || null,
+        maskedPan: kyc?.maskedPan || null,
+        panName: kyc?.panName || null,
+        hasGst: Boolean(kyc?.gstNumber),
+        hasFrontDoc: Boolean(frontFileId),
+        hasBackDoc: Boolean(backFileId),
+        hasSelfie: Boolean(selfieFileId),
+        hasLiveness: Boolean(selfieVideoFileId),
+        hasAddressDoc: Boolean(addressFileId),
+        hasPoliceDoc: Boolean(policeFileId),
+        mediaFileIds: {
+          front: frontFileId,
+          back: backFileId,
+          selfie: selfieFileId,
+          liveness: selfieVideoFileId,
+          address: addressFileId,
+          police: policeFileId,
+        },
+        livenessSummary: null,
+      },
+      bank: {
+        bankVerified: Boolean(kyc?.bankVerified),
+        maskedBankAccount: kyc?.maskedBankAccount || null,
+        bankIfsc: kyc?.bankIfsc || null,
+        bankName: kyc?.bankName || null,
+        accountHolderName: kyc?.accountHolderName || null,
+        bankVerificationStatus: bankMeta?.status || (kyc?.bankVerified ? 'VERIFIED' : 'NOT_VERIFIED'),
+        bankNameMatchResult: bankMeta?.nameMatchResult || bankMeta?.nameMatch || null,
+        bankIsSandbox: Boolean(bankMeta?.isSandbox),
+        maskedUpi: kyc?.maskedUpi || null,
+        upiVerificationStatus: upiMeta?.status || 'NOT_VERIFIED',
+        payoutEligibility:
+          kyc?.bankVerified && !bankMeta?.isSandbox && c.verificationStatus === 'approved'
+            ? 'ELIGIBLE_PENDING_RAZORPAYX_APPROVAL'
+            : bankMeta?.isSandbox
+              ? 'SANDBOX_ONLY_DISABLED'
+              : 'BLOCKED_UNVERIFIED',
+      },
+      location: {
+        declaredCity: c.city || null,
+        serviceAreas: (c.serviceAreas || []).map((sa: any) => ({ area: sa.area, city: sa.city })),
+        source:
+          sc && typeof sc.latitude === 'number' && typeof sc.longitude === 'number'
+            ? 'declared_service_center'
+            : c.city
+              ? 'declared'
+              : 'unavailable',
+        label: sc?.label || c.city || null,
+        latitude: sc && typeof sc.latitude === 'number' ? Number(Number(sc.latitude).toFixed(3)) : null,
+        longitude: sc && typeof sc.longitude === 'number' ? Number(Number(sc.longitude).toFixed(3)) : null,
+        updatedAt: sc?.updatedAt || c.lastActiveAt || c.updatedAt,
+        isStale: lastActiveMs > 0 ? Date.now() - lastActiveMs > 30 * 60_000 : true,
+        isOnline: onlineNow,
+        lastActiveAt: c.lastActiveAt || null,
+      },
+      profileChangeRequests: (profileChanges || []).map((p: any) => ({
+        id: p.id,
+        status: p.status,
+        requestedFields: p.requestedFields,
+        previousSnapshot: p.previousSnapshot,
+        reason: p.reason || null,
+        reviewNotes: p.reviewNotes || null,
+        reviewedByName: p.reviewedByName || null,
+        faceMatchStatus: p.faceMatchStatus || null,
+        createdAt: p.createdAt,
+        decidedAt: p.decidedAt || null,
+      })),
+    };
+  }
+
+  async streamCompanionPrivateMedia(companionId: string, fileId: string, res: Response) {
+    const meta = await this.prisma.uploadedFile.findFirst({
+      where: { id: fileId, companionId },
+      select: { id: true, key: true, mimeType: true },
+    });
+    if (!meta || !meta.key.startsWith('private/')) {
+      throw new NotFoundException('Private KYC media not found');
+    }
+    const root = path.resolve(process.cwd(), 'uploads', 'private');
+    const location = path.resolve(process.cwd(), 'uploads', meta.key);
+    if (!location.startsWith(root + path.sep)) {
+      throw new NotFoundException('Invalid media path');
+    }
+
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Type', meta.mimeType || 'application/octet-stream');
+    res.setHeader('Content-Disposition', 'inline');
+
+    const existsOnDisk = await fs.promises
+      .access(location, fs.constants.R_OK)
+      .then(() => true)
+      .catch(() => false);
+    if (existsOnDisk) {
+      res.sendFile(location);
+      return;
+    }
+
+    const record = await this.prisma.uploadedFile.findUnique({
+      where: { id: meta.id },
+      select: { data: true },
+    });
+    if (record?.data) {
+      res.send(Buffer.from(record.data));
+      return;
+    }
+
+    throw new NotFoundException('Private KYC media bytes unavailable');
+  }
+
+  // ── S2S: Admin Verification Decision (Approve / Reject / Request Resubmission) ──
+  async updateVerificationDecision(
+    companionId: string,
+    payload: { status: 'approved' | 'rejected' | 'resubmit_required' | 'REQUEST_RESUBMISSION'; reason?: string },
+  ) {
     const companion = await this.prisma.companion.findUnique({ where: { id: companionId } });
     if (!companion) throw new NotFoundException('Companion not found');
 
-    const isApproved = payload.status === 'approved';
-    const targetVerificationStatus = isApproved ? 'approved' : 'rejected';
+    const raw = String(payload.status || '').trim().toLowerCase();
+    const isApproved = raw === 'approved';
+    const isResubmission = ['resubmit_required', 'request_resubmission', 'resubmission_required'].includes(raw);
+    const targetVerificationStatus = isApproved
+      ? 'approved'
+      : isResubmission
+        ? 'resubmit_required'
+        : 'rejected';
     const targetProfileStatus = isApproved ? 'published' : 'draft';
     if (
       companion.verificationStatus === targetVerificationStatus &&
@@ -1399,11 +1686,17 @@ export class InternalService {
       },
     });
 
-    // Also update companionKYC status if exists
+    // Also update companionKYC timestamps & reason accurately
     await this.prisma.companionKYC.updateMany({
       where: { companionId },
       data: {
-        rejectionReason: isApproved ? null : (payload.reason || 'Verification rejected by administrator'),
+        rejectionReason: isApproved
+          ? null
+          : payload.reason ||
+            (isResubmission
+              ? 'Please resubmit clearer verification documents.'
+              : 'Verification rejected by administrator'),
+        approvedAt: isApproved ? new Date() : null,
         rejectedAt: isApproved ? null : new Date(),
       },
     }).catch(() => {});
@@ -1413,10 +1706,16 @@ export class InternalService {
       data: {
         companionId,
         type: 'system',
-        title: isApproved ? 'Profile Verified & Published! 🎉' : 'Verification Update',
+        title: isApproved
+          ? 'Profile Verified & Published! 🎉'
+          : isResubmission
+            ? 'Verification Resubmission Requested'
+            : 'Verification Update',
         body: isApproved
           ? 'Congratulations! Your profile has been approved and is now live for bookings.'
-          : `Your verification submission was not approved: ${payload.reason || 'Please check requirements and re-apply.'}`,
+          : isResubmission
+            ? `Action required: ${payload.reason || 'Please re-upload the requested verification details.'}`
+            : `Your verification submission was not approved: ${payload.reason || 'Please check requirements and re-apply.'}`,
         isRead: false,
       },
     }).catch(() => null);
@@ -1427,8 +1726,8 @@ export class InternalService {
       } catch {}
     }
 
-    this.logger.log(`[S2S Admin] Verification decision for companion ${companionId}: ${payload.status}`);
-    return { success: true, companion: updated };
+    this.logger.log(`[S2S Admin] Verification decision for companion ${companionId}: ${targetVerificationStatus}`);
+    return { success: true, status: targetVerificationStatus, companion: updated };
   }
 
   // ── S2S: Admin Ban / Unban Companion ──

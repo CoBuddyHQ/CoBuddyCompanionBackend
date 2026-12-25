@@ -230,6 +230,7 @@ export class RequestsService {
         vacationMode: { select: { enabled: true } },
         hourlyRate: true,
         city: true,
+        workPreferences: true,
         categories: { select: { category: true } },
         serviceAreas: { select: { city: true, area: true } },
       },
@@ -248,7 +249,19 @@ export class RequestsService {
             : 'Companion is currently offline for Book Now requests. Try Schedule Later for upcoming slots.',
         );
       }
-    } else if (companion.vacationMode?.enabled === true) {
+    } else {
+      const wp =
+        companion.workPreferences &&
+        typeof companion.workPreferences === 'object' &&
+        !Array.isArray(companion.workPreferences)
+          ? (companion.workPreferences as Record<string, any>)
+          : {};
+      if (wp.acceptScheduledBookings === false) {
+        throw new ConflictException(
+          'Companion has paused Schedule Later requests for now.',
+        );
+      }
+      if (companion.vacationMode?.enabled === true) {
       // Schedule Later allows offline companions, blocking only overlapping vacation dates.
       const vac = await this.prisma.vacationMode?.findUnique?.({
         where: { companionId: dto.companionId },
@@ -271,6 +284,7 @@ export class RequestsService {
         throw new ConflictException(
           'Selected date overlaps the companion vacation period.',
         );
+      }
       }
     }
     const hourlyRate = companion.hourlyRate === null ? 0 : Number(companion.hourlyRate);

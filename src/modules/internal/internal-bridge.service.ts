@@ -150,8 +150,14 @@ export class InternalBridgeService {
     cityName?: string;
     documentType?: string;
     idDocumentUrl?: string;
+    backDocUrl?: string;
     selfieUrl?: string;
+    livenessUrl?: string;
     backgroundDeclarationUrl?: string;
+    provider?: string;
+    isSandbox?: boolean;
+    verificationReference?: string;
+    maskedDocNumber?: string;
     status?: string;
   }): Promise<boolean> {
     if (!this.internalSecret) return false;

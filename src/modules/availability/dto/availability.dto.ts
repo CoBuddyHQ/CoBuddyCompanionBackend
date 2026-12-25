@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsBoolean, IsString, IsOptional, IsArray, ValidateNested } from 'class-validator';
+import { IsBoolean, IsString, IsOptional, IsArray, ValidateNested, IsNumber, Min, Max } from 'class-validator';
 import { Type } from 'class-transformer';
 
 export class DayScheduleDto {
@@ -108,4 +108,37 @@ export class LiveAvailabilityDto {
   @ApiProperty()
   @IsBoolean()
   isAvailable: boolean;
+}
+
+export class ScheduledOptInDto {
+  @ApiProperty()
+  @IsBoolean()
+  enabled: boolean;
+}
+
+export class HeartbeatDto {
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsNumber()
+  @Min(-90)
+  @Max(90)
+  latitude?: number;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsNumber()
+  @Min(-180)
+  @Max(180)
+  longitude?: number;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  accuracy?: number;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsBoolean()
+  locationConsent?: boolean;
 }

@@ -4,7 +4,9 @@ import { AvailabilityService } from './availability.service';
 import {
   AddDateOverrideDto,
   AddSlotDto,
+  HeartbeatDto,
   LiveAvailabilityDto,
+  ScheduledOptInDto,
   UpdateSlotDto,
   VacationModeDto,
 } from './dto/availability.dto';
@@ -36,9 +38,9 @@ export class AvailabilityController {
   /** POST /companion/availability/heartbeat */
   @Post('heartbeat')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Refresh foreground online presence heartbeat (30-min server policy)' })
-  heartbeat(@CurrentCompanion() c: JwtPayload) {
-    return this.availabilityService.heartbeat(c.sub);
+  @ApiOperation({ summary: 'Refresh foreground online presence heartbeat (30-min server policy) with optional consented live GPS' })
+  heartbeat(@CurrentCompanion() c: JwtPayload, @Body() dto?: HeartbeatDto) {
+    return this.availabilityService.heartbeat(c.sub, new Date(), dto);
   }
 
   /** PUT /companion/availability/live */
@@ -46,6 +48,13 @@ export class AvailabilityController {
   @ApiOperation({ summary: 'Set live availability' })
   setLiveAvailable(@CurrentCompanion() c: JwtPayload, @Body() dto: LiveAvailabilityDto) {
     return this.availabilityService.setLiveAvailable(c.sub, dto.isAvailable);
+  }
+
+  /** PUT /companion/availability/scheduled */
+  @Put('scheduled')
+  @ApiOperation({ summary: 'Enable or pause Schedule Later (7-day advance) booking requests independently from Book Now' })
+  setScheduledOptIn(@CurrentCompanion() c: JwtPayload, @Body() dto: ScheduledOptInDto) {
+    return this.availabilityService.setScheduledOptIn(c.sub, dto.enabled);
   }
 
   /** PUT /companion/availability/vacation */

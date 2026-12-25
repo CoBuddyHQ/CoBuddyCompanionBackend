@@ -198,7 +198,11 @@ export class AvailabilityService {
    * Authenticated foreground heartbeat (every 2-5 minutes).
    * Strictly atomic & refuses to override manual Offline, Vacation Mode, or already-expired (>30m) state.
    */
-  async heartbeat(companionId: string, now: Date = new Date()) {
+  async heartbeat(
+    companionId: string,
+    now: Date = new Date(),
+    location?: { latitude?: number; longitude?: number; accuracy?: number; locationConsent?: boolean },
+  ) {
     const companion = await this.prisma.companion.findUnique({
       where: { id: companionId },
       select: {
@@ -208,6 +212,7 @@ export class AvailabilityService {
         isOnline: true,
         isAvailable: true,
         lastActiveAt: true,
+        workPreferences: true,
         vacationMode: { select: { enabled: true } },
       },
     });
@@ -237,6 +242,38 @@ export class AvailabilityService {
       };
     }
 
+    const hasFreshCoords =
+      location?.locationConsent === true &&
+      typeof location.latitude === 'number' &&
+      typeof location.longitude === 'number' &&
+      Number.isFinite(location.latitude) &&
+      Number.isFinite(location.longitude) &&
+      location.latitude >= -90 &&
+      location.latitude <= 90 &&
+      location.longitude >= -180 &&
+      location.longitude <= 180;
+    const prevWp =
+      companion.workPreferences &&
+      typeof companion.workPreferences === 'object' &&
+      !Array.isArray(companion.workPreferences)
+        ? (companion.workPreferences as Record<string, any>)
+        : {};
+    const nextWp = hasFreshCoords
+      ? {
+          ...prevWp,
+          liveLocation: {
+            latitude: location!.latitude,
+            longitude: location!.longitude,
+            accuracy:
+              typeof location!.accuracy === 'number' && Number.isFinite(location!.accuracy)
+                ? location!.accuracy
+                : null,
+            updatedAt: now.toISOString(),
+            consentGranted: true,
+          },
+        }
+      : undefined;
+
     const cutoff = getPresenceCutoff(now);
     // Atomic check-and-refresh so an expiry sweep racing with heartbeat cannot corrupt state.
     if (isCompanionCurrentlyOnline(companion, now)) {
@@ -248,9 +285,12 @@ export class AvailabilityService {
               isAvailable: true,
               lastActiveAt: { gt: cutoff },
             },
-            data: { lastActiveAt: now },
+            data: { lastActiveAt: now, ...(nextWp ? { workPreferences: nextWp } : {}) },
           })
-        : (await this.prisma.companion.update({ where: { id: companionId }, data: { lastActiveAt: now } }), { count: 1 });
+        : (await this.prisma.companion.update({
+            where: { id: companionId },
+            data: { lastActiveAt: now, ...(nextWp ? { workPreferences: nextWp } : {}) },
+          }), { count: 1 });
       if (atomicRefresh.count > 0) {
         return {
           updated: true,
@@ -259,6 +299,7 @@ export class AvailabilityService {
           vacationModeEnabled: false,
           lastActiveAt: now.toISOString(),
           expiresAt: new Date(now.getTime() + PRESENCE_TIMEOUT_MS).toISOString(),
+          locationUpdated: hasFreshCoords,
           reason: null,
         };
       }
@@ -284,8 +325,14 @@ export class AvailabilityService {
   async getAvailability(companionId: string) {
     const companion = await this.prisma.companion.findUnique({
       where: { id: companionId },
-      select: { isAvailable: true }
+      select: { isAvailable: true, workPreferences: true },
     });
+    const wp =
+      companion?.workPreferences &&
+      typeof companion.workPreferences === 'object' &&
+      !Array.isArray(companion.workPreferences)
+        ? (companion.workPreferences as Record<string, any>)
+        : {};
 
     const defaultHours = await this.prisma.weeklySchedule.findMany({
       where: { companionId },
@@ -313,6 +360,13 @@ export class AvailabilityService {
 
     return {
       isAvailable: companion?.isAvailable ?? false,
+      acceptScheduledBookings: wp.acceptScheduledBookings !== false,
+      distanceSource:
+        wp.liveLocation?.consentGranted === true && wp.liveLocation?.updatedAt
+          ? 'live_gps'
+          : wp.serviceCenter
+            ? 'service_area_center'
+            : null,
       vacationMode: vacationMode ? {
         enabled: vacationMode.enabled,
         awayFrom: vacationMode.awayFrom ?? '',
@@ -352,12 +406,24 @@ export class AvailabilityService {
       }
     }
     const now = new Date();
+    let clearedWorkPrefs: Record<string, any> | undefined;
+    if (!nextLive && this.prisma.companion.findUnique) {
+      const existing = await this.prisma.companion
+        .findUnique({ where: { id: companionId }, select: { workPreferences: true } })
+        .catch(() => null);
+      if (existing?.workPreferences && typeof existing.workPreferences === 'object' && !Array.isArray(existing.workPreferences)) {
+        const copy = { ...(existing.workPreferences as Record<string, any>) };
+        delete copy.liveLocation;
+        clearedWorkPrefs = copy;
+      }
+    }
     await this.prisma.companion.update({
       where: { id: companionId },
       data: {
         isAvailable: nextLive,
         isOnline: nextLive,
         ...(nextLive ? { lastActiveAt: now } : {}),
+        ...(clearedWorkPrefs ? { workPreferences: clearedWorkPrefs } : {}),
       },
     });
     void this.broadcastPresenceChange(companionId, nextLive, nextLive ? null : 'offline', nextLive ? now : null);
@@ -368,6 +434,32 @@ export class AvailabilityService {
       lastActiveAt: nextLive ? now.toISOString() : null,
       expiresAt: nextLive ? new Date(now.getTime() + PRESENCE_TIMEOUT_MS).toISOString() : null,
     };
+  }
+
+  // ── PUT /companion/availability/scheduled ────────────────────────────────────
+  async setScheduledOptIn(companionId: string, enabled: boolean) {
+    const existing = await this.prisma.companion.findUnique({
+      where: { id: companionId },
+      select: { id: true, workPreferences: true },
+    });
+    if (!existing) throw new NotFoundException('Companion not found');
+    const prevWp =
+      existing.workPreferences &&
+      typeof existing.workPreferences === 'object' &&
+      !Array.isArray(existing.workPreferences)
+        ? (existing.workPreferences as Record<string, any>)
+        : {};
+    const acceptScheduledBookings = Boolean(enabled);
+    await this.prisma.companion.update({
+      where: { id: companionId },
+      data: {
+        workPreferences: {
+          ...prevWp,
+          acceptScheduledBookings,
+        },
+      },
+    });
+    return { success: true, acceptScheduledBookings };
   }
 
   // ── PUT /companion/availability/vacation — Endpoints.AVAILABILITY.VACATION ──────
