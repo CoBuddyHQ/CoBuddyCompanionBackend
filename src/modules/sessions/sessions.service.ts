@@ -1541,12 +1541,25 @@ export class SessionsService {
     if (!payload?.callId || !payload?.event) {
       throw new BadRequestException('callId and event are required');
     }
-    if (['call_accept', 'call_decline', 'call_end', 'call_busy', 'call_missed', 'call_cancel', 'call_expired'].includes(payload.event)) {
+    const isCleanupEvent = [
+      'call_accept',
+      'call_decline',
+      'call_end',
+      'call_busy',
+      'call_missed',
+      'call_cancel',
+      'call_expired',
+    ].includes(payload.event);
+    if (isCleanupEvent) {
       clearPendingCompanionCall(companionId, payload.callId);
     }
     const session = await this.findSessionOrThrow(companionId, sessionId);
-    if (!['upcoming', 'pre_arrival', 'checked_in', 'active', 'extending'].includes(session.status)) {
-      throw new BadRequestException('Calls are only available on active or upcoming sessions');
+    const allowAfterTerminal = ['call_end', 'call_cancel', 'call_decline', 'call_busy', 'call_missed', 'call_expired'].includes(payload.event);
+    if (
+      !allowAfterTerminal &&
+      !['upcoming', 'pre_arrival', 'checked_in', 'active', 'extending'].includes(session.status)
+    ) {
+      throw new BadRequestException('Calls are only available on active or upcoming paid sessions');
     }
 
     const companion = await this.prisma.companion.findUnique({
@@ -1902,7 +1915,7 @@ export class SessionsService {
         amount: confirmed,
         customerInitials: session.customerInitials,
         description: `Session: ${session.category.replace(/_/g, ' ')} — ${session.venueName}`,
-        payoutEligibleAt: new Date(Date.now() + 24 * 60 * 60 * 1000), // 24h hold — clears within 24 hours of session completion
+        payoutEligibleAt: new Date(Date.now() + 48 * 60 * 60 * 1000), // 48h hold — matches earnings clearance & notification
       },
     });
 

@@ -3,6 +3,9 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { PaymentsService } from '../payments/payments.service';
 import { MasterDataService } from '../master-data/master-data.service';
 
+export const EARNINGS_HOLD_HOURS = 48;
+const EARNINGS_HOLD_MS = EARNINGS_HOLD_HOURS * 60 * 60 * 1000;
+
 @Injectable()
 export class EarningsService {
   private readonly logger = new Logger(EarningsService.name);
@@ -14,7 +17,7 @@ export class EarningsService {
 
   /**
    * Auto-clears pending earnings transactions whose clearance window (payoutEligibleAt)
-   * has passed, or whose session was completed more than 24 hours ago.
+   * has passed, or whose session was completed more than 48 hours ago.
    */
   async autoClearEligibleEarnings(companionId?: string): Promise<number> {
     const now = new Date();
@@ -23,7 +26,7 @@ export class EarningsService {
       type: { not: 'payout_transfer' },
       OR: [
         { payoutEligibleAt: { lte: now } },
-        { createdAt: { lte: new Date(now.getTime() - 24 * 60 * 60 * 1000) } },
+        { createdAt: { lte: new Date(now.getTime() - EARNINGS_HOLD_MS) } },
       ],
     };
     if (companionId) {
@@ -579,7 +582,7 @@ export class EarningsService {
     const dayEnd = new Date(target);
     dayEnd.setHours(23, 59, 59, 999);
 
-    const [txs, bundle] = await Promise.all([
+    const [txs] = await Promise.all([
       this.prisma.earningsTransaction.findMany({
         where: {
           companionId,
@@ -588,26 +591,21 @@ export class EarningsService {
         },
         orderBy: { createdAt: 'desc' },
       }),
-      this.masterData?.getBundle?.().catch(() => null) ?? Promise.resolve(null),
     ]);
 
-    const feePct = Number(
-      bundle?.systemConfig?.commission?.platformFeePercentage ??
-        bundle?.defaults?.platformFeePercent ??
-        20,
-    );
-    const feeFraction = Number.isFinite(feePct) && feePct >= 0 ? feePct / 100 : 0.2;
-
+    // Single transparent pricing model: Customer pays platform service fee + tax on top;
+    // do not synthesize a second hidden commission deduction from companion earnings.
     const netEarnings = txs.reduce((s, t) => s + Number(t.amount), 0);
     const platformFee = txs
-      .filter((t) => t.type === 'session_earning')
-      .reduce((s, t) => s + Math.round(Number(t.amount) * feeFraction), 0);
+      .filter((t) => String(t.type) === 'platform_fee')
+      .reduce((s, t) => s + Math.abs(Number(t.amount)), 0);
 
     return {
       date: dayStart.toISOString().split('T')[0],
-      netEarnings,              // after platform fees
+      netEarnings,
       grossEarnings: netEarnings + platformFee,
       platformFee,
+      pricingModel: 'customer_service_fee',
       // Mapped to Transaction[] shape for earningsStore.recentTransactions
       transactions: txs.map((t) => this.toTransactionResponse(t)),
     };
@@ -635,12 +633,25 @@ export class EarningsService {
     };
   }
 
+  private resolveLegalInvoiceConfig() {
+    const legalEntityName = (process.env.LEGAL_ENTITY_NAME || '').trim() || null;
+    const legalGstin = (process.env.LEGAL_GSTIN || '').trim() || null;
+    const taxInvoiceAvailable = Boolean(legalEntityName && legalGstin);
+    return {
+      legalEntityName,
+      legalGstin,
+      taxInvoiceAvailable,
+      documentType: taxInvoiceAvailable ? ('tax_invoice' as const) : ('statement' as const),
+      disclaimer: taxInvoiceAvailable
+        ? null
+        : 'Earnings statement summary only — verified legal entity name and GSTIN are required before issuing a tax invoice.',
+    };
+  }
+
   // ── GET /companion/earnings/invoices ──────────────────────────────────────
-  // TaxInvoiceDetailsScreen fields:
-  //   invoiceId, date, amount, companionCode (CPN-XXXXX), panNumber
-  //   breakdown: { baseAmount, platformFee (20%), gst (18% on fee), netPayout }
 
   async getInvoices(companionId: string, page = 1, limit = 20) {
+    const legal = this.resolveLegalInvoiceConfig();
     const sessions = await this.prisma.session.findMany({
       where: { companionId, status: 'completed' },
       orderBy: { completedAt: 'desc' },
@@ -648,27 +659,30 @@ export class EarningsService {
       take: limit,
     });
     return {
+      documentType: legal.documentType,
+      taxInvoiceAvailable: legal.taxInvoiceAvailable,
       invoices: sessions.map((s) => ({
         invoiceId: `INV-${s.id.slice(0, 8).toUpperCase()}`,
         sessionId: s.id,
+        documentType: legal.documentType,
         date: s.completedAt?.toISOString() ?? s.createdAt.toISOString(),
         amount: Number(s.confirmedEarning ?? s.estimatedTotal),
         category: s.category.toLowerCase(),
         venueName: s.venueName,
         durationMinutes: s.durationMinutes,
-        status: 'issued',
+        status: legal.taxInvoiceAvailable ? 'issued' : 'statement',
       })),
     };
   }
 
   // ── GET /companion/earnings/invoices/:invoiceId ───────────────────────────
-  // TaxInvoiceDetailsScreen (CPN-111) data shape:
-  //   baseAmount, platformFee (20%), gst (18% on platformFee), netPayout
-  //   companionCode: CPN-XXXXX (from companion.id), panNumber (from companion KYC)
+  // Reconciles directly to recorded earnings ledger rows under the single
+  // customer-service-fee model (no double commission/GST deduction, no fake GSTIN).
 
   async getInvoiceDetail(companionId: string, invoiceId: string) {
+    const legal = this.resolveLegalInvoiceConfig();
     const sessionIdPrefix = invoiceId.replace('INV-', '').toLowerCase();
-    const [session, companion, bundle] = await Promise.all([
+    const [session, companion] = await Promise.all([
       this.prisma.session.findFirst({
         where: { companionId, status: 'completed', id: { startsWith: sessionIdPrefix } },
       }),
@@ -676,38 +690,47 @@ export class EarningsService {
         where: { id: companionId },
         select: { id: true, kyc: { select: { maskedPan: true } } },
       }),
-      this.masterData?.getBundle?.().catch(() => null) ?? Promise.resolve(null),
     ]);
     if (!session) throw new NotFoundException('Invoice not found');
 
-    const feePct = Number(
-      bundle?.systemConfig?.commission?.platformFeePercentage ??
-        bundle?.defaults?.platformFeePercent ??
-        20,
-    );
-    const taxPct = Number(bundle?.systemConfig?.commission?.taxPercentage ?? 18);
-    const feeFraction = Number.isFinite(feePct) && feePct >= 0 ? feePct / 100 : 0.2;
-    const taxFraction = Number.isFinite(taxPct) && taxPct >= 0 ? taxPct / 100 : 0.18;
-
-    const baseAmount = Number(session.confirmedEarning ?? session.estimatedTotal);
-    const platformFee = Math.round(baseAmount * feeFraction);
-    const gst = Math.round(platformFee * taxFraction);
-    const netPayout = baseAmount - platformFee - gst;
+    const ledgerRows = this.prisma.earningsTransaction?.findMany
+      ? await this.prisma.earningsTransaction
+          .findMany({ where: { companionId, sessionId: session.id } })
+          .catch(() => [])
+      : [];
+    const earningTotal = ledgerRows
+      .filter((t: any) => ['session_earning', 'extension_earning', 'safety_bonus'].includes(String(t.type)))
+      .reduce((s: number, t: any) => s + Number(t.amount || 0), 0);
+    const baseAmount =
+      ledgerRows.length > 0
+        ? earningTotal
+        : Number(session.confirmedEarning ?? session.estimatedTotal);
+    const platformFee = ledgerRows
+      .filter((t: any) => String(t.type) === 'platform_fee')
+      .reduce((s: number, t: any) => s + Math.abs(Number(t.amount || 0)), 0);
+    const gst = ledgerRows
+      .filter((t: any) => String(t.type) === 'gst_deduction')
+      .reduce((s: number, t: any) => s + Math.abs(Number(t.amount || 0)), 0);
+    const netPayout = Math.max(0, baseAmount - platformFee - gst);
 
     return {
       invoiceId,
       sessionId: session.id,
       date: session.completedAt?.toISOString(),
-      // Breakdown matching TaxInvoiceDetailsScreen LINE_ITEMS
+      documentType: legal.documentType,
+      taxInvoiceAvailable: legal.taxInvoiceAvailable,
+      disclaimer: legal.disclaimer,
+      pricingModel: 'customer_service_fee',
+      // Reconciled breakdown (matches earnings ledger; customer fee paid separately)
       baseAmount,
       platformFee,
-      platformFeePercentage: feePct,
+      platformFeePercentage: baseAmount > 0 ? Math.round((platformFee / baseAmount) * 10000) / 100 : 0,
       gst,
-      taxPercentage: taxPct,
+      taxPercentage: platformFee > 0 ? Math.round((gst / platformFee) * 10000) / 100 : 0,
       netPayout,
-      // Parties section
-      billedTo: 'CoBuddy Technologies Pvt Ltd',
-      gstin: '29AABCU9603R1ZX',
+      // Parties section — verified legal config only, never hardcoded mock values
+      billedTo: legal.legalEntityName,
+      gstin: legal.legalGstin,
       companionCode: companion ? `CPN-${companion.id.slice(0, 5).toUpperCase()}` : null,
       panNumber: companion?.kyc?.maskedPan ?? null,
       // Session info
@@ -715,7 +738,7 @@ export class EarningsService {
       venueName: session.venueName,
       durationMinutes: session.durationMinutes,
       language: session.language,
-      status: 'paid',
+      status: legal.taxInvoiceAvailable ? 'issued' : 'statement',
     };
   }
 
