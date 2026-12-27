@@ -696,11 +696,14 @@ export class SessionsService {
     // S2S cross-backend sync to Customer Backend
     if (session.requestId) {
       const startedIso = sessionStartTime.toISOString();
+      const endedIso = authoritativeEnd.toISOString();
       await this.notifyCustomerBackendOfSessionUpdate(session.requestId, {
         status: 'in_progress',
         sessionId: session.id,
         companionSessionId: session.id,
         startedAt: startedIso,
+        newStart: startedIso,
+        newEnd: endedIso,
         eventTimestamp: startedIso,
         actorType: 'COMPANION',
         actorId: companionId,
