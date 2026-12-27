@@ -153,7 +153,9 @@ describe('CoBuddy 2026-12-27 Flow Audit Regressions (Companion Backend)', () => 
           hourlyRate: 800,
           lastActiveAt: null,
           workPreferences: { acceptScheduledBookings: true },
-          availability: [],
+          weeklySchedules: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map(day => ({
+              day, active: true, times: '09:00 AM - 06:00 PM',
+            })),
           blockedDates: [],
           serviceAreas: [],
           languages: [],

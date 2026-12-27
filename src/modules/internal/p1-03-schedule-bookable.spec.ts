@@ -33,6 +33,47 @@ describe('P1 #03: Decouple Book Now online status from Schedule Later bookabilit
     ...overrides,
   });
 
+  it('rejects missing schedules for offline or stale companions', () => {
+    const service = new InternalService({} as any, {} as any);
+    for (const flags of [{}, { isOnline: true, isAvailable: true, lastActiveAt: new Date(0) }]) {
+      const out = (service as any).sanitizeCompanionPublic(makeBase({ ...flags, weeklySchedules: [] }));
+      expect(out.isBookable).toBe(false);
+      expect(out.unavailableReason).toBe('no_upcoming_slots');
+    }
+  });
+
+  it('excludes a fully occupied week from the profile and the time picker', async () => {
+    const c = makeBase();
+    const db = {
+      companion: { findFirst: async () => c },
+      session: { findMany: async () => [{
+        companionId: c.id, scheduledStart: new Date(0), scheduledEnd: new Date(Date.now() + 10 * 86400_000),
+      }] },
+      bookingRequest: { findMany: async () => [] },
+    };
+    const service = new InternalService(db as any, {} as any);
+    expect((await service.getCompanionById(c.id)).acceptsScheduled).toBe(false);
+    const picker = await service.getCompanionAvailability(c.id, { bookingMode: 'scheduled' });
+    expect(picker.days.some(day => day.slots.some(slot => slot.available))).toBe(false);
+  });
+
+  it('applies 45 vs 50 minutes of lead time and accepts the exact cutoff', () => {
+    jest.useFakeTimers();
+    try {
+      const service = new InternalService({} as any, {} as any);
+      const first = (bookingMode: string) => (service as any).buildAvailability(
+        makeBase(), null, [], { bookingMode, startDate: '2027-01-02', days: 1 },
+      ).days[0].slots[0].available;
+      jest.setSystemTime(new Date('2027-01-02T08:13:00+05:30'));
+      expect(first('scheduled')).toBe(false);
+      expect(first('book_now')).toBe(true);
+      jest.setSystemTime(new Date('2027-01-02T08:10:00+05:30'));
+      expect(first('scheduled')).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('returns isBookable=true and isBookNowAvailable=false for offline opted-in companion with valid future slots', () => {
     const service = new InternalService({} as any, {} as any);
     const out = (service as any).sanitizeCompanionPublic(makeBase());

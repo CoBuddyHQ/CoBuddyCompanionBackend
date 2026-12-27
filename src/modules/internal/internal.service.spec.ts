@@ -192,7 +192,9 @@ describe('InternalService public profile contract', () => {
       isAvailable: true,
       isOnline: true,
       lastActiveAt: new Date(Date.now() - 30 * 60 * 1000),
-      weeklySchedules: [],
+      weeklySchedules: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map(day => ({
+        day, active: true, times: '09:00 AM - 06:00 PM',
+      })),
       serviceAreas: [],
       categories: [],
       languages: [],
@@ -254,6 +256,8 @@ describe('InternalService companion reactivation boundary', () => {
 
   it('filters companions by customer distance against stored serviceCenter and travelRadius', async () => {
     const prisma = {
+      session: { findMany: jest.fn().mockResolvedValue([]) },
+      bookingRequest: { findMany: jest.fn().mockResolvedValue([]) },
       companion: {
         findMany: jest.fn().mockResolvedValue([
           {
@@ -309,6 +313,8 @@ describe('InternalService companion reactivation boundary', () => {
 
   it('returns offline companions and ignores live GPS radius in scheduled mode while hiding indefinite vacation', async () => {
     const prisma = {
+      session: { findMany: jest.fn().mockResolvedValue([]) },
+      bookingRequest: { findMany: jest.fn().mockResolvedValue([]) },
       companion: {
         findMany: jest.fn().mockResolvedValue([
           {
@@ -328,7 +334,9 @@ describe('InternalService companion reactivation boundary', () => {
             languages: [],
             serviceAreas: [],
             galleryPhotos: [],
-            weeklySchedules: [],
+            weeklySchedules: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map(day => ({
+              day, active: true, times: '09:00 AM - 06:00 PM',
+            })),
           },
           {
             id: 'vac-indefinite',
@@ -368,6 +376,8 @@ describe('InternalService companion reactivation boundary', () => {
 
   it('defaults Book Now discovery to 5 km radius and sorts by rounded distance, rating desc, then hourly rate asc', async () => {
     const prisma = {
+      session: { findMany: jest.fn().mockResolvedValue([]) },
+      bookingRequest: { findMany: jest.fn().mockResolvedValue([]) },
       companion: {
         findMany: jest.fn().mockResolvedValue([
           {
@@ -437,6 +447,8 @@ describe('InternalService companion reactivation boundary', () => {
 
   it('prefers fresh consented live GPS over serviceCenter and falls back when stale, and honors acceptScheduledBookings=false', async () => {
     const prisma = {
+      session: { findMany: jest.fn().mockResolvedValue([]) },
+      bookingRequest: { findMany: jest.fn().mockResolvedValue([]) },
       companion: {
         findMany: jest.fn().mockResolvedValue([
           {

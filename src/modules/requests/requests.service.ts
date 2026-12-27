@@ -11,7 +11,7 @@ import {
   isCompanionCurrentlyOnline,
 } from '../availability/presence.util';
 import {
-  DEFAULT_BOOKING_POLICY,
+  resolveBookingPolicy,
   computePaymentDueAt,
   getPaymentHoldMinutesForMode,
   hasSessionGapConflict,
@@ -377,7 +377,8 @@ export class RequestsService {
       throw new BadRequestException('Companion has no published positive rate.');
     }
 
-    const gapMinutes = DEFAULT_BOOKING_POLICY.betweenSessionGapMinutes;
+    const policy = resolveBookingPolicy(this.internalBridgeService?.getCachedMasterBundle?.()?.systemConfig);
+    const gapMinutes = policy.betweenSessionGapMinutes;
     const gapMs = gapMinutes * 60_000;
     const candidateSessions = await (this.prisma.session.findMany
       ? this.prisma.session.findMany({
@@ -472,6 +473,7 @@ export class RequestsService {
       const req = await tx.bookingRequest.create({
         data: {
           id: dto.bookingId,
+          bookingMode,
           ...(resolvePublicBookingRef(dto.bookingRef) ? { bookingRef: resolvePublicBookingRef(dto.bookingRef)! } : {}),
           companionId: dto.companionId,
           customerId: dto.customerId,
@@ -841,7 +843,8 @@ export class RequestsService {
       const acceptedEnd = req.status === 'counter_proposed'
         ? req.counterProposedEnd ?? req.proposedEnd
         : req.proposedEnd;
-      const gapMinutes = DEFAULT_BOOKING_POLICY.betweenSessionGapMinutes;
+      const policy = resolveBookingPolicy(this.internalBridgeService?.getCachedMasterBundle?.()?.systemConfig);
+      const gapMinutes = policy.betweenSessionGapMinutes;
       const gapMs = gapMinutes * 60_000;
       const candidateConflicts = await (tx.session.findMany
         ? tx.session.findMany({
@@ -878,7 +881,10 @@ export class RequestsService {
           `This time is within the required ${gapMinutes}-minute gap of another accepted booking.`,
         );
       }
-      const { paymentDueAt } = computePaymentDueAt(now, acceptedStart);
+      const { paymentDueAt } = computePaymentDueAt(
+        now, acceptedStart, policy,
+        req.bookingMode === 'book_now' || req.bookingMode === 'scheduled' ? req.bookingMode : undefined,
+      );
 
       const claim = await tx.bookingRequest.updateMany({
         where: {
@@ -1037,6 +1043,8 @@ export class RequestsService {
     await this.notifyCustomerBackendOfStatusUpdate(requestId, {
       status: 'accepted',
       passCode: sessionPassCode,
+      acceptedAt: updated.respondedAt?.toISOString(),
+      paymentDueAt: updated.expiresAt?.toISOString(),
       companionId,
       sessionId: session.id,
       newStart: acceptedStart.toISOString(),

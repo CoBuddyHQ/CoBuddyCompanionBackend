@@ -66,6 +66,27 @@ function createHarness(overrides: { conflict?: boolean; counter?: boolean } = {}
 }
 
 describe('companion booking acceptance', () => {
+  it('sends the reservation deadline for near-term scheduled requests', async () => {
+    jest.useFakeTimers();
+    try {
+      const now = new Date(+start - 90 * 60_000);
+      jest.setSystemTime(now);
+      const { service, tx, bridge } = createHarness();
+      const req = await tx.bookingRequest.findFirst();
+      req.bookingMode = 'scheduled';
+      tx.bookingRequest.findUniqueOrThrow.mockImplementation(async () => ({
+        ...req, ...tx.bookingRequest.updateMany.mock.calls[0][0].data,
+      }));
+      await service.acceptRequest('companion-1', 'request-1');
+      expect(bridge.syncBookingStatus).toHaveBeenCalledWith(expect.objectContaining({
+        acceptedAt: now.toISOString(),
+        paymentDueAt: new Date(+now + 15 * 60_000).toISOString(),
+      }));
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('serializes acceptance and rejects a time range overlapping an existing session', async () => {
     const { service, tx } = createHarness({ conflict: true });
 

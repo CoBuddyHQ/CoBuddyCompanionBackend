@@ -2,6 +2,8 @@ import { Injectable, Logger } from '@nestjs/common';
 import * as crypto from 'crypto';
 
 export interface BookingStatusSyncPayload {
+  acceptedAt?: string;
+  paymentDueAt?: string;
   customerBookingId: string;
   status: 'accepted' | 'declined' | 'counter_proposed' | 'in_progress' | 'completed' | 'cancelled';
   sessionPassCode?: string;

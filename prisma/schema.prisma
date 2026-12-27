@@ -442,6 +442,7 @@ model CompanionKYC {
 // ─────────────────────────────────────────────────────────────────────────────
 
 model BookingRequest {
+  bookingMode           String?
   id                       String        @id @default(cuid())
   bookingRef               String?       @unique
   companionId              String

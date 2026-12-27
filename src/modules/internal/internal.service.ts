@@ -15,6 +15,8 @@ import {
 import {
   DEFAULT_BOOKING_POLICY,
   hasSessionGapConflict,
+  getPaymentHoldMinutesForMode,
+  inferBookingMode,
   resolveBookingPolicy,
 } from '../availability/booking-policy.util';
 import { recordPendingCompanionCallSignal } from '../sessions/call-ice.util';
@@ -256,11 +258,13 @@ export class InternalService {
       `Matched ${searchable.length} published companions (mode=${isScheduledMode ? 'scheduled' : 'book_now'}) from ${total} eligible records.`,
     );
 
+    const busy = await this.readBusyWindows(searchable.map(c => c.id), undefined, 7, bundle);
     let sanitized = searchable.map((c) =>
       this.sanitizeCompanionPublic(
         c,
         bundle,
         hasCustomerCoords ? { lat: customerLat!, lng: customerLng! } : undefined,
+        busy.get(c.id),
       ),
     );
 
@@ -334,13 +338,14 @@ export class InternalService {
       throw new NotFoundException(`Companion with ID ${id} not found or not currently published`);
     }
 
-    return this.sanitizeCompanionPublic(companion, bundle);
+    const busy = await this.readBusyWindows([id], undefined, 7, bundle);
+    return this.sanitizeCompanionPublic(companion, bundle, undefined, busy.get(id));
   }
 
   // ── GET /api/v1/internal/companions/:id/availability ────────────────────────
   async getCompanionAvailability(
     id: string,
-    query?: { startDate?: string; days?: number; durationHours?: number },
+    query?: { startDate?: string; days?: number; durationHours?: number; bookingMode?: string },
   ) {
     const companion = await this.prisma.companion.findFirst({
       where: {
@@ -363,60 +368,62 @@ export class InternalService {
     }
 
     const bundle = await this.masterData?.getBundle?.().catch(() => null);
-    const timeZone = 'Asia/Kolkata';
-    const daysCount = Math.min(Math.max(Number(query?.days) || 7, 1), 14);
-    const durationMinutes = Math.min(
-      Math.max(Math.round((Number(query?.durationHours) || 1) * 60), 60),
-      8 * 60,
-    );
+    const days = Math.min(Math.max(Math.round(Number(query?.days) || 7), 1), 14);
+    const busy = await this.readBusyWindows([id], query?.startDate, days, bundle);
+    return this.buildAvailability(companion, bundle, busy.get(id) ?? [], { ...query, days });
+  }
 
-    const todayYmd = normalizeDateToYmd(new Date(), timeZone) || new Date().toISOString().slice(0, 10);
-    const startYmd = normalizeDateToYmd(query?.startDate, timeZone) || todayYmd;
-    const endYmd = addDaysYmd(startYmd, daysCount);
-    const windowStart = buildIstInstant(startYmd, 0, timeZone);
-    const windowEnd = buildIstInstant(endYmd, 23 * 60 + 59, timeZone);
-
-    const [activeSessions, pendingOrAcceptedRequests] = await Promise.all([
+  // Two range queries per page, including conflicts just outside the requested days.
+  private async readBusyWindows(ids: string[], from: string | undefined, days: number, bundle: any) {
+    const byId = new Map<string, Array<{ startMs: number; endMs: number }>>();
+    if (!ids.length) return byId;
+    const zone = 'Asia/Kolkata';
+    const start = normalizeDateToYmd(from, zone) || normalizeDateToYmd(new Date(), zone)!;
+    const gap = resolveBookingPolicy(bundle?.systemConfig).betweenSessionGapMinutes * 60000;
+    const startTime = new Date(buildIstInstant(start, 0, zone).getTime() - gap);
+    const endTime = new Date(buildIstInstant(addDaysYmd(start, days), 0, zone).getTime() + gap);
+    const companionId = ids.length === 1 ? ids[0] : { in: ids };
+    const [sessions, requests] = await Promise.all([
       this.prisma.session.findMany({
         where: {
-          companionId: id,
-          status: { in: ['upcoming', 'pre_arrival', 'checked_in', 'active', 'extending'] },
-          scheduledStart: { lt: windowEnd },
-          scheduledEnd: { gt: windowStart },
+          companionId, status: { in: ['upcoming', 'pre_arrival', 'checked_in', 'active', 'extending'] },
+          scheduledStart: { lt: endTime }, scheduledEnd: { gt: startTime },
         },
-        select: { id: true, scheduledStart: true, scheduledEnd: true },
+        select: { companionId: true, scheduledStart: true, scheduledEnd: true },
       }),
       this.prisma.bookingRequest.findMany({
         where: {
-          companionId: id,
-          status: { in: ['pending', 'accepted', 'counter_proposed'] },
-          proposedStart: { lt: windowEnd },
-          proposedEnd: { gt: windowStart },
+          companionId, status: { in: ['pending', 'accepted', 'counter_proposed'] },
+          proposedStart: { lt: endTime }, proposedEnd: { gt: startTime },
         },
-        select: { id: true, status: true, expiresAt: true, proposedStart: true, proposedEnd: true },
+        select: { companionId: true, expiresAt: true, proposedStart: true, proposedEnd: true },
       }),
     ]);
+    const add = (id: string, start: Date, end: Date) => {
+      const slots = byId.get(id) ?? [];
+      slots.push({ startMs: new Date(start).getTime(), endMs: new Date(end).getTime() });
+      byId.set(id, slots);
+    };
+    for (const s of sessions) add(s.companionId ?? ids[0], s.scheduledStart, s.scheduledEnd);
+    for (const r of requests) {
+      if (!r.expiresAt || new Date(r.expiresAt).getTime() > Date.now()) {
+        add(r.companionId ?? ids[0], r.proposedStart, r.proposedEnd);
+      }
+    }
+    return byId;
+  }
 
-    const nowMs = Date.now();
+  private buildAvailability(
+    companion: any, bundle: any, busyWindows: Array<{ startMs: number; endMs: number }>,
+    query: { days?: number; startDate?: string; durationHours?: number; bookingMode?: string },
+  ) {
+    const timeZone = 'Asia/Kolkata';
+    const daysCount = query.days ?? 7;
+    const durationMinutes = Math.min(Math.max(Math.round((Number(query.durationHours) || 1) * 60), 60), 480);
+    const now = new Date(Date.now());
+    const startYmd = normalizeDateToYmd(query.startDate, timeZone) || normalizeDateToYmd(now, timeZone)!;
     const bookingPolicy = resolveBookingPolicy(bundle?.systemConfig);
     const gapMinutes = bookingPolicy.betweenSessionGapMinutes;
-    const minLeadMinutes =
-      bookingPolicy.minAcceptWindowMinutes +
-      bookingPolicy.bookNowPayHoldMinutes +
-      bookingPolicy.travelPrepMinutes;
-    const busyWindows: Array<{ startMs: number; endMs: number }> = [
-      ...activeSessions.map((s) => ({
-        startMs: new Date(s.scheduledStart).getTime(),
-        endMs: new Date(s.scheduledEnd).getTime(),
-      })),
-      ...pendingOrAcceptedRequests
-        .filter((r) => !r.expiresAt || new Date(r.expiresAt).getTime() > nowMs)
-        .map((r) => ({
-          startMs: new Date(r.proposedStart).getTime(),
-          endMs: new Date(r.proposedEnd).getTime(),
-        })),
-    ];
-
     const sysHours = bundle?.systemConfig?.serviceHours;
     const defaultStartMin = parseTimeLabelToMinutes(sysHours?.openTime) ?? 9 * 60;
     const defaultEndMin = parseTimeLabelToMinutes(sysHours?.closeTime) ?? 21 * 60;
@@ -540,7 +547,7 @@ export class InternalService {
           }
         }
       } else if (windows.length === 0) {
-        if (!companion.isAvailable) {
+        if (!isCompanionCurrentlyOnline(companion, now)) {
           daysResult.push({
             date: ymd,
             dayName,
@@ -575,14 +582,16 @@ export class InternalService {
       }
 
       const sortedMins = [...candidateMinutes].sort((a, b) => a - b);
-      const minLeadCutoffMs = nowMs + minLeadMinutes * 60 * 1000;
       const slots = sortedMins.map((startMin) => {
         const time = formatMinutesToTimeLabel(startMin);
         const startInstant = buildIstInstant(ymd, startMin, timeZone);
         const slotStartMs = startInstant.getTime();
         const slotEndMs = slotStartMs + durationMinutes * 60 * 1000;
 
-        if (slotStartMs < minLeadCutoffMs) {
+        const mode = inferBookingMode(startInstant, now, query.bookingMode, bookingPolicy.bookNowMaxHoursAway);
+        const hold = getPaymentHoldMinutesForMode(startInstant, now, mode, bookingPolicy);
+        const lead = bookingPolicy.minAcceptWindowMinutes + hold + bookingPolicy.travelPrepMinutes;
+        if (slotStartMs < now.getTime() + lead * 60000) {
           return { time, isoStart: startInstant.toISOString(), available: false, reason: 'Past or too soon' };
         }
         const blockedByOverride = partialOverrides.some(
@@ -614,7 +623,7 @@ export class InternalService {
       companionId: companion.id,
       timeZone,
       schedulePublished: hasWeeklySchedule || customSlots.length > 0,
-      isAvailable: Boolean(companion.isAvailable || companion.isOnline),
+      isAvailable: isCompanionCurrentlyOnline(companion, now),
       hourlyRate,
       sessionDuration: companion.sessionDuration,
       vacationMode: vacation?.enabled
@@ -738,6 +747,7 @@ export class InternalService {
     c: any,
     masterBundle?: any,
     customerCoords?: { lat: number; lng: number },
+    busyWindows: Array<{ startMs: number; endMs: number }> = [],
   ) {
     const hourlyRate = c.hourlyRate === null || c.hourlyRate === undefined ? null : Number(c.hourlyRate);
     const validHourlyRate = hourlyRate !== null && Number.isFinite(hourlyRate) && hourlyRate > 0 ? hourlyRate : null;
@@ -838,48 +848,10 @@ export class InternalService {
         : {};
     const indefiniteVacation =
       c.vacationMode?.enabled === true && (!c.vacationMode?.awayFrom || !c.vacationMode?.returnOn);
-    const timeZone = 'Asia/Kolkata';
-    const todayYmd = normalizeDateToYmd(new Date(), timeZone) || new Date().toISOString().slice(0, 10);
-    const vacAwayYmd = c.vacationMode?.enabled ? normalizeDateToYmd(c.vacationMode.awayFrom, timeZone) : null;
-    const vacReturnYmd = c.vacationMode?.enabled ? normalizeDateToYmd(c.vacationMode.returnOn, timeZone) : null;
-    const rawOverrides = Array.isArray(c.dateOverrides) ? c.dateOverrides : [];
-    const activeWeekDays = availabilitySlots.filter((w) => w.active !== false);
-    const hasPublishedWeeklySchedule =
-      (Array.isArray(c.weeklySchedules) && c.weeklySchedules.length > 0) ||
-      availabilitySlots.length > 0;
-    let openScheduledDaysInNext7 = 0;
-    let all7DaysOnVacation = Boolean(c.vacationMode?.enabled && indefiniteVacation);
-    if (!indefiniteVacation && validHourlyRate !== null) {
-      let vacCount = 0;
-      for (let i = 0; i < 7; i += 1) {
-        const ymd = addDaysYmd(todayYmd, i);
-        const dayShort = getDayShortInTimeZone(ymd, timeZone).toLowerCase();
-        const inVac =
-          c.vacationMode?.enabled === true &&
-          (!vacAwayYmd || ymd >= vacAwayYmd) &&
-          (!vacReturnYmd || ymd <= vacReturnYmd);
-        if (inVac) {
-          vacCount += 1;
-          continue;
-        }
-        const ov = rawOverrides.find((o: any) => normalizeDateToYmd(o?.date, timeZone) === ymd);
-        if (ov?.isBlocked) continue;
-        if (ov && !ov.isBlocked && ov.startTime && ov.endTime) {
-          openScheduledDaysInNext7 += 1;
-          continue;
-        }
-        if (hasPublishedWeeklySchedule) {
-          const dayMatches = activeWeekDays.some(
-            (w) => String(w.day || '').trim().toLowerCase().slice(0, 3) === dayShort.slice(0, 3),
-          );
-          if (dayMatches) openScheduledDaysInNext7 += 1;
-        } else {
-          openScheduledDaysInNext7 += 1;
-        }
-      }
-      if (vacCount === 7) all7DaysOnVacation = true;
-    }
-    const hasUpcomingScheduledSlots = validHourlyRate !== null && openScheduledDaysInNext7 > 0;
+    // Use the same one-hour slot calculation as the public availability endpoint.
+    const schedule = this.buildAvailability(c, masterBundle, busyWindows, { bookingMode: 'scheduled' });
+    const all7DaysOnVacation = schedule.days.every(day => day.status === 'vacation');
+    const hasUpcomingScheduledSlots = schedule.days.some(day => day.slots.some(slot => slot.available));
     const scheduledOptedIn =
       (c.accountStatus === undefined || c.accountStatus === null || c.accountStatus === 'active') &&
       (c.verificationStatus === undefined || c.verificationStatus === null || c.verificationStatus === 'approved') &&

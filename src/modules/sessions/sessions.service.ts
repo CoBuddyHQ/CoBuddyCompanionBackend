@@ -208,7 +208,10 @@ export class SessionsService {
           updatedAt: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
           status: { in: ['upcoming', 'active', 'extending', 'completed', 'cancelled'] },
         },
-        select: { id: true, requestId: true, status: true, sessionPassCode: true },
+        select: {
+          id: true, requestId: true, status: true, sessionPassCode: true,
+          request: { select: { respondedAt: true, expiresAt: true, bookingMode: true } },
+        },
         take: 200,
         orderBy: { updatedAt: 'asc' },
       });
@@ -231,7 +234,11 @@ export class SessionsService {
           sessionId: session.id,
           status,
           ...(status === 'accepted' && session.sessionPassCode
-            ? { sessionPassCode: session.sessionPassCode }
+            ? {
+                sessionPassCode: session.sessionPassCode,
+                acceptedAt: session.request?.respondedAt?.toISOString(),
+                paymentDueAt: session.request?.bookingMode ? session.request.expiresAt?.toISOString() : undefined,
+              }
             : {}),
         });
         if (!synced) break;
