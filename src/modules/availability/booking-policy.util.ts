@@ -87,6 +87,35 @@ export function getPaymentHoldMinutesForMode(
   return hoursAway < 24 ? policy.sameDayPayHoldMinutes : policy.advancePayHoldMinutes;
 }
 
+export function computePaymentDueAt(
+  acceptedAt: Date,
+  scheduledStart: Date,
+  policy: BookingPolicyConfig = DEFAULT_BOOKING_POLICY,
+  mode?: BookingMode | null,
+): { holdMinutes: number; paymentDueAt: Date } {
+  const acceptedMs = acceptedAt.getTime();
+  const startMs = scheduledStart.getTime();
+  const hoursAway = Number.isFinite(startMs) ? (startMs - acceptedMs) / 3_600_000 : 24;
+  const resolvedMode: BookingMode =
+    mode === 'book_now' || mode === 'scheduled'
+      ? mode
+      : hoursAway <= policy.bookNowMaxHoursAway
+        ? 'book_now'
+        : 'scheduled';
+  const holdMinutes =
+    resolvedMode === 'book_now'
+      ? policy.bookNowPayHoldMinutes
+      : hoursAway < 24
+        ? policy.sameDayPayHoldMinutes
+        : policy.advancePayHoldMinutes;
+  const rawDueMs = acceptedMs + holdMinutes * 60_000;
+  const travelCapMs = Number.isFinite(startMs) && startMs > 0
+    ? startMs - policy.travelPrepMinutes * 60_000
+    : rawDueMs;
+  const cappedMs = Math.max(acceptedMs, Math.min(rawDueMs, travelCapMs));
+  return { holdMinutes, paymentDueAt: new Date(cappedMs) };
+}
+
 /**
  * Exact total-gap check: 1:00–2:00 PM & 2:30–3:30 PM => NO conflict (30m total gap).
  * 1:00–2:00 PM & 2:29–3:29 PM => CONFLICT.

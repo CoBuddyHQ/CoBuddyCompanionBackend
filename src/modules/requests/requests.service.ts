@@ -1,4 +1,5 @@
 import { Injectable, NotFoundException, BadRequestException, Logger, Optional, ConflictException } from '@nestjs/common';
+import { Cron } from '@nestjs/schedule';
 import { PrismaService } from '../../prisma/prisma.service';
 import { NotificationsGateway } from '../notifications/notifications.gateway';
 import { CreateInternalBookingRequestDto, ModifyInternalBookingRequestDto } from './dto/internal-booking-request.dto';
@@ -11,6 +12,7 @@ import {
 } from '../availability/presence.util';
 import {
   DEFAULT_BOOKING_POLICY,
+  computePaymentDueAt,
   getPaymentHoldMinutesForMode,
   hasSessionGapConflict,
   inferBookingMode,
@@ -19,6 +21,89 @@ import {
 @Injectable()
 export class RequestsService {
   private readonly logger = new Logger(RequestsService.name);
+  private holdExpiryRunning = false;
+
+  @Cron('* * * * *')
+  async expireUnpaidAcceptedHolds(now = new Date()): Promise<number> {
+    if (
+      this.holdExpiryRunning ||
+      !this.prisma?.bookingRequest?.findMany ||
+      !this.prisma?.bookingRequest?.updateMany
+    ) {
+      return 0;
+    }
+    this.holdExpiryRunning = true;
+    let expiredCount = 0;
+    try {
+      const overdue = await this.prisma.bookingRequest.findMany({
+        where: {
+          status: 'accepted',
+          paymentStatus: 'pending',
+          expiresAt: { lte: now },
+        },
+        select: { id: true, companionId: true, customerInitials: true, bookingRef: true },
+        take: 100,
+      });
+      for (const req of overdue || []) {
+        const claim = await this.prisma.bookingRequest.updateMany({
+          where: {
+            id: req.id,
+            status: 'accepted',
+            paymentStatus: 'pending',
+            expiresAt: { lte: now },
+          },
+          data: { status: 'expired' },
+        });
+        if (!claim.count) continue;
+        expiredCount += 1;
+
+        if (this.prisma?.session?.updateMany) {
+          await this.prisma.session
+            .updateMany({
+              where: {
+                requestId: req.id,
+                status: { in: ['upcoming', 'pre_arrival'] },
+              },
+              data: {
+                status: 'cancelled',
+                cancelReason: 'payment_hold_expired',
+                cancelledBy: 'system',
+              },
+            })
+            .catch(() => {});
+        }
+        if (this.prisma?.notification?.create) {
+          const notif = await this.prisma.notification
+            .create({
+              data: {
+                companionId: req.companionId,
+                type: 'request',
+                title: 'Payment Hold Expired — Slot Released',
+                body: `Unpaid booking from ${req.customerInitials || 'Customer'} expired and your time slot is open again.`,
+                data: JSON.stringify({ requestId: req.id, route: 'CPN_067_Inbox' }),
+                isRead: false,
+              },
+            })
+            .catch(() => null);
+          if (notif) this.notificationsGateway?.emitNotification?.(req.companionId, notif);
+        }
+        await this.notifyCustomerBackendOfStatusUpdate(req.id, {
+          status: 'expired',
+          reason: 'Payment hold expired before checkout completed. The time slot has been released.',
+          companionId: req.companionId,
+        }).catch(() => {});
+      }
+      if (expiredCount > 0) {
+        this.logger.log(`Expired ${expiredCount} unpaid accepted payment hold(s) and released slots.`);
+      }
+      return expiredCount;
+    } catch {
+      this.logger.warn('Failed while sweeping expired unpaid payment holds.');
+      return expiredCount;
+    } finally {
+      this.holdExpiryRunning = false;
+    }
+  }
 
   constructor(
     private prisma: PrismaService,
@@ -793,7 +878,7 @@ export class RequestsService {
           `This time is within the required ${gapMinutes}-minute gap of another accepted booking.`,
         );
       }
-      const paymentHoldMinutes = getPaymentHoldMinutesForMode(acceptedStart, now);
+      const { paymentDueAt } = computePaymentDueAt(now, acceptedStart);
 
       const claim = await tx.bookingRequest.updateMany({
         where: {
@@ -807,7 +892,7 @@ export class RequestsService {
           respondedAt: now,
           proposedStart: acceptedStart,
           proposedEnd: acceptedEnd,
-          expiresAt: new Date(now.getTime() + paymentHoldMinutes * 60_000),
+          expiresAt: paymentDueAt,
         },
       });
       if (claim.count !== 1) {
