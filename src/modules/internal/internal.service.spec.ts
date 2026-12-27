@@ -145,7 +145,9 @@ describe('InternalService public profile contract', () => {
       const slot11am = satBooked?.slots.find((s) => s.time === '11:00 AM');
       expect(slot10am?.available).toBe(false);
       expect(slot10am?.reason).toBe('Already booked');
-      expect(slot11am?.available).toBe(true);
+      expect(slot11am?.available).toBe(false); // 30-min TOTAL buffer gap after 10:00–11:00 session
+      const slot12pm = satBooked?.slots.find((s) => s.time === '12:00 PM');
+      expect(slot12pm?.available).toBe(true);
       expect(vacDay?.status).toBe('vacation');
       expect(blockedDay?.status).toBe('blocked_date');
     } finally {
@@ -199,7 +201,9 @@ describe('InternalService public profile contract', () => {
 
     expect(stale.isAvailable).toBe(false);
     expect(stale.isOnline).toBe(false);
-    expect(stale.isBookable).toBe(false);
+    expect(stale.isBookNowAvailable).toBe(false);
+    expect(stale.acceptsScheduled).toBe(true);
+    expect(stale.isBookable).toBe(true);
     expect(stale.unavailableReason).toBe('stale_heartbeat');
   });
 

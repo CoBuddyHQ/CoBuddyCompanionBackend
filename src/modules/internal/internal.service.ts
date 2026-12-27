@@ -12,6 +12,11 @@ import {
   getCompanionUnavailableReason,
   isCompanionCurrentlyOnline,
 } from '../availability/presence.util';
+import {
+  DEFAULT_BOOKING_POLICY,
+  hasSessionGapConflict,
+  resolveBookingPolicy,
+} from '../availability/booking-policy.util';
 import { recordPendingCompanionCallSignal } from '../sessions/call-ice.util';
 import {
   addDaysYmd,
@@ -392,13 +397,19 @@ export class InternalService {
     ]);
 
     const nowMs = Date.now();
+    const bookingPolicy = resolveBookingPolicy(bundle?.systemConfig);
+    const gapMinutes = bookingPolicy.betweenSessionGapMinutes;
+    const minLeadMinutes =
+      bookingPolicy.minAcceptWindowMinutes +
+      bookingPolicy.bookNowPayHoldMinutes +
+      bookingPolicy.travelPrepMinutes;
     const busyWindows: Array<{ startMs: number; endMs: number }> = [
       ...activeSessions.map((s) => ({
         startMs: new Date(s.scheduledStart).getTime(),
         endMs: new Date(s.scheduledEnd).getTime(),
       })),
       ...pendingOrAcceptedRequests
-        .filter((r) => r.status !== 'pending' || new Date(r.expiresAt).getTime() > nowMs)
+        .filter((r) => !r.expiresAt || new Date(r.expiresAt).getTime() > nowMs)
         .map((r) => ({
           startMs: new Date(r.proposedStart).getTime(),
           endMs: new Date(r.proposedEnd).getTime(),
@@ -563,7 +574,7 @@ export class InternalService {
       }
 
       const sortedMins = [...candidateMinutes].sort((a, b) => a - b);
-      const minLeadCutoffMs = nowMs + 15 * 60 * 1000;
+      const minLeadCutoffMs = nowMs + minLeadMinutes * 60 * 1000;
       const slots = sortedMins.map((startMin) => {
         const time = formatMinutesToTimeLabel(startMin);
         const startInstant = buildIstInstant(ymd, startMin, timeZone);
@@ -579,8 +590,8 @@ export class InternalService {
         if (blockedByOverride) {
           return { time, isoStart: startInstant.toISOString(), available: false, reason: 'Companion unavailable' };
         }
-        const blockedByBooking = busyWindows.some(
-          (bw) => bw.startMs < slotEndMs && bw.endMs > slotStartMs,
+        const blockedByBooking = busyWindows.some((bw) =>
+          hasSessionGapConflict(slotStartMs, slotEndMs, bw.startMs, bw.endMs, gapMinutes),
         );
         if (blockedByBooking) {
           return { time, isoStart: startInstant.toISOString(), available: false, reason: 'Already booked' };
@@ -886,7 +897,8 @@ export class InternalService {
       responseTime: null,
       isAvailable: onlineNow,
       isOnline: onlineNow,
-      isBookable: onlineNow,
+      isBookable: onlineNow || acceptsScheduled,
+      isBookNowAvailable: onlineNow,
       acceptsBookNow: onlineNow,
       acceptsScheduled,
       unavailableReason,

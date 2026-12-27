@@ -36,6 +36,32 @@ export const DEFAULT_BOOKING_POLICY: BookingPolicyConfig = Object.freeze({
   minAcceptWindowMinutes: 5,
 });
 
+function posNum(value: unknown, fallback: number, min = 0, max = 10080): number {
+  const n = Number(value);
+  return Number.isFinite(n) && n >= min && n <= max ? n : fallback;
+}
+
+export function resolveBookingPolicy(systemConfig?: Record<string, any> | null): BookingPolicyConfig {
+  const raw = systemConfig?.booking ?? {};
+  return {
+    timezone:
+      typeof raw.timezone === 'string' && raw.timezone.trim()
+        ? raw.timezone.trim()
+        : DEFAULT_BOOKING_POLICY.timezone,
+    advanceWindowDays: Math.round(posNum(raw.advanceWindowDays, DEFAULT_BOOKING_POLICY.advanceWindowDays, 1, 30)),
+    bookNowMaxHoursAway: posNum(raw.bookNowMaxHoursAway, DEFAULT_BOOKING_POLICY.bookNowMaxHoursAway, 0.5, 6),
+    bookNowAcceptMinutes: Math.round(posNum(raw.bookNowAcceptMinutes, DEFAULT_BOOKING_POLICY.bookNowAcceptMinutes, 5, 60)),
+    sameDayAcceptMinutes: Math.round(posNum(raw.sameDayAcceptMinutes, DEFAULT_BOOKING_POLICY.sameDayAcceptMinutes, 10, 360)),
+    advanceAcceptMinutes: Math.round(posNum(raw.advanceAcceptMinutes, DEFAULT_BOOKING_POLICY.advanceAcceptMinutes, 30, 1440)),
+    bookNowPayHoldMinutes: Math.round(posNum(raw.bookNowPayHoldMinutes, DEFAULT_BOOKING_POLICY.bookNowPayHoldMinutes, 5, 30)),
+    sameDayPayHoldMinutes: Math.round(posNum(raw.sameDayPayHoldMinutes, DEFAULT_BOOKING_POLICY.sameDayPayHoldMinutes, 5, 60)),
+    advancePayHoldMinutes: Math.round(posNum(raw.advancePayHoldMinutes, DEFAULT_BOOKING_POLICY.advancePayHoldMinutes, 10, 120)),
+    travelPrepMinutes: Math.round(posNum(raw.travelPrepMinutes, DEFAULT_BOOKING_POLICY.travelPrepMinutes, 10, 120)),
+    betweenSessionGapMinutes: Math.round(posNum(raw.betweenSessionGapMinutes, DEFAULT_BOOKING_POLICY.betweenSessionGapMinutes, 0, 180)),
+    minAcceptWindowMinutes: Math.round(posNum(raw.minAcceptWindowMinutes, DEFAULT_BOOKING_POLICY.minAcceptWindowMinutes, 1, 30)),
+  };
+}
+
 export function inferBookingMode(
   proposedStart: Date,
   now: Date = new Date(),

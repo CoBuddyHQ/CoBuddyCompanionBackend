@@ -807,6 +807,7 @@ export class RequestsService {
           respondedAt: now,
           proposedStart: acceptedStart,
           proposedEnd: acceptedEnd,
+          expiresAt: new Date(now.getTime() + paymentHoldMinutes * 60_000),
         },
       });
       if (claim.count !== 1) {

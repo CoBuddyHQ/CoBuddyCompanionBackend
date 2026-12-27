@@ -108,6 +108,7 @@ describe('session pass ownership boundary', () => {
   });
 
   it('activates and syncs in_progress to Customer Backend only when booking payment and pass code both match', async () => {
+    const startSoon = new Date(Date.now() + 10 * 60_000);
     const sessionRow = {
       id: 'session-paid',
       requestId: 'req-paid',
@@ -117,9 +118,9 @@ describe('session pass ownership boundary', () => {
       sessionPassCode: '7359',
       customerInitials: 'Q.C.',
       venueName: 'Cafe',
-      scheduledStart: new Date('2026-12-14T12:00:00.000Z'),
-      scheduledEnd: new Date('2026-12-14T14:00:00.000Z'),
-      createdAt: new Date('2026-12-14T10:00:00.000Z'),
+      scheduledStart: startSoon,
+      scheduledEnd: new Date(startSoon.getTime() + 120 * 60_000),
+      createdAt: new Date(startSoon.getTime() - 20 * 60_000),
     };
     const prisma = {
       session: {
@@ -159,6 +160,7 @@ describe('session pass ownership boundary', () => {
     }) as any;
 
     try {
+      const startSoon = new Date(Date.now() + 10 * 60_000);
       const sessionRow = {
         id: 'session-reconcile',
         requestId: 'req-reconcile',
@@ -168,9 +170,9 @@ describe('session pass ownership boundary', () => {
         sessionPassCode: '7359',
         customerInitials: 'Q.C.',
         venueName: 'Cafe',
-        scheduledStart: new Date('2026-12-14T12:00:00.000Z'),
-        scheduledEnd: new Date('2026-12-14T14:00:00.000Z'),
-        createdAt: new Date('2026-12-14T10:00:00.000Z'),
+        scheduledStart: startSoon,
+        scheduledEnd: new Date(startSoon.getTime() + 120 * 60_000),
+        createdAt: new Date(startSoon.getTime() - 20 * 60_000),
       };
       const prisma = {
         session: {

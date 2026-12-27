@@ -433,6 +433,9 @@ export class SessionsService {
 
   // ── GET /companion/sessions/upcoming ─────────────────────────────────────
   async getUpcoming(companionId: string) {
+    if (!this.internalBridgeService?.getCachedMasterBundle?.()) {
+      await this.internalBridgeService?.getMasterDataBundle?.()?.catch?.(() => null);
+    }
     const sessions = await this.prisma.session.findMany({
       where: {
         companionId,
@@ -496,6 +499,9 @@ export class SessionsService {
 
   // ── GET /companion/sessions/:sessionId ────────────────────────────────────
   async getSession(companionId: string, sessionId: string) {
+    if (!this.internalBridgeService?.getCachedMasterBundle?.()) {
+      await this.internalBridgeService?.getMasterDataBundle?.()?.catch?.(() => null);
+    }
     const cleanId = (sessionId || '').trim();
     const session = await this.prisma.session.findFirst({
       where: {
@@ -616,7 +622,25 @@ export class SessionsService {
   // ── POST /companion/sessions/:sessionId/verify-customer ───────────────────
   async verifyCustomer(companionId: string, sessionId: string, passCode: string) {
     const session = await this.findSessionOrThrow(companionId, sessionId);
+    const reconciled = await this.reconcileIfStale(session, Date.now());
+    if (reconciled === 'no_show' || reconciled === 'cancelled') {
+      throw new BadRequestException('This session window has expired and can no longer be started.');
+    }
+    if (['cancelled', 'no_show', 'completed', 'disputed'].includes(String(session.status || '').toLowerCase())) {
+      throw new BadRequestException(`Cannot start session because this session is ${session.status}.`);
+    }
     await this.assertBookingPaymentConfirmed(session);
+
+    const nowMs = Date.now();
+    const scheduledStartMs = new Date(session.scheduledStart || 0).getTime();
+    if (
+      session.status !== 'active' &&
+      Number.isFinite(scheduledStartMs) &&
+      scheduledStartMs > 0 &&
+      nowMs < scheduledStartMs - 30 * 60 * 1000
+    ) {
+      throw new BadRequestException('Session check-in and start open 30 minutes before the scheduled start time.');
+    }
 
     const cleanInput = typeof passCode === 'string' ? passCode.trim() : '';
     const cleanSessionPass = (session.sessionPassCode || '').trim();
@@ -1818,26 +1842,43 @@ export class SessionsService {
     }
 
     this.lastLocationTimestampBySession.set(rolePingKey, pingMs);
-    // Best-effort S2S relay to Customer booking-scoped Socket.IO room (never calls Google APIs)
+    // Awaited bounded S2S relay to Customer booking-scoped Socket.IO room so sender sees honest delivery state.
     const customerApiUrl = (process.env.CUSTOMER_API_URL || '').replace(/\/+$/, '');
+    let customerDelivered = false;
+    let customerDeliveredAt: string | null = null;
     if (customerApiUrl && internalToken) {
-      void fetch(`${customerApiUrl}/api/v1/internal/chat/location-relay`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-internal-service-key': internalToken },
-        body: JSON.stringify({
-          bookingId: session.requestId || session.id,
-          userType: 'COMPANION',
-          latitude,
-          longitude,
-          accuracy: dto.accuracy ?? null,
-          timestamp: pingDate.toISOString(),
-        }),
-        signal: AbortSignal.timeout(4000),
-      }).catch(() => {});
+      try {
+        const relayRes = await fetch(`${customerApiUrl}/api/v1/internal/chat/location-relay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-internal-service-key': internalToken },
+          body: JSON.stringify({
+            bookingId: session.requestId || session.id,
+            userType: 'COMPANION',
+            latitude,
+            longitude,
+            accuracy: dto.accuracy ?? null,
+            timestamp: pingDate.toISOString(),
+          }),
+          signal: AbortSignal.timeout(4000),
+        });
+        customerDelivered = relayRes.ok;
+        if (relayRes.ok) {
+          customerDeliveredAt = new Date().toISOString();
+        } else {
+          this.logger.warn(`Customer location relay returned HTTP ${relayRes.status} for session ${session.id}`);
+        }
+      } catch {
+        customerDelivered = false;
+      }
     }
     return {
       success: true,
       accepted: true,
+      adminReceived: true,
+      adminReceivedAt: new Date().toISOString(),
+      customerDelivered,
+      customerDeliveredAt,
+      deliveryStatus: customerDelivered ? 'delivered' : 'admin_only_customer_pending',
       lat: latitude,
       lng: longitude,
       latitude,
@@ -1957,6 +1998,7 @@ export class SessionsService {
         companionId,
         OR: [{ id: cleanId }, { requestId: cleanId }],
       },
+      include: { request: { select: { paymentStatus: true, bookingRef: true } } },
     });
     if (!session) throw new NotFoundException('Session not found');
     return session;
@@ -2047,6 +2089,26 @@ export class SessionsService {
     this.logger.log('Session finalized and earnings recorded.');
   }
 
+  private resolveVenueCoords(
+    venueId?: string | null,
+    venueName?: string | null,
+  ): { lat: number; lng: number; latitude: number; longitude: number } | null {
+    const bundle = this.internalBridgeService?.getCachedMasterBundle?.();
+    const venues: any[] = Array.isArray(bundle?.venues) ? bundle.venues : [];
+    const normName = String(venueName || '').trim().toLowerCase();
+    const match = venues.find(
+      (v) =>
+        (venueId && v?.id === venueId) ||
+        (normName && String(v?.name || '').trim().toLowerCase() === normName),
+    );
+    const lat = Number(match?.lat ?? match?.latitude);
+    const lng = Number(match?.lng ?? match?.longitude);
+    if (Number.isFinite(lat) && Number.isFinite(lng)) {
+      return { lat, lng, latitude: lat, longitude: lng };
+    }
+    return null;
+  }
+
   // Returns EXACT Session interface from store.types.ts
   toSessionResponse(session: any) {
     const durationMinutes = Number(session.durationMinutes || 60);
@@ -2058,6 +2120,7 @@ export class SessionsService {
         : session.checkInTime && Number.isFinite(new Date(session.checkInTime).getTime())
           ? new Date(new Date(session.checkInTime).getTime() + durationMinutes * 60_000)
           : session.scheduledEnd;
+    const venueCoords = this.resolveVenueCoords(session.venueId, session.venueName);
     return {
       sessionId: session.id,
       requestId: session.requestId ?? null,
@@ -2083,6 +2146,7 @@ export class SessionsService {
         venueType: session.venueType,
         meetingPoint: session.venueMeetingPoint,
         landmark: session.venueLandmark,
+        ...(venueCoords ?? {}),
       },
       scheduledStart: session.scheduledStart.toISOString(),
       scheduledEnd: computedEnd?.toISOString?.() ?? session.scheduledEnd.toISOString(),
