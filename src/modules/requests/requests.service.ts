@@ -11,6 +11,10 @@ import {
   isCompanionCurrentlyOnline,
 } from '../availability/presence.util';
 import {
+  normalizeDateToYmd,
+  buildIstInstant,
+} from '../internal/companion-catalog.util';
+import {
   resolveBookingPolicy,
   computePaymentDueAt,
   getPaymentHoldMinutesForMode,
@@ -358,8 +362,12 @@ export class RequestsService {
           'Companion is currently on vacation and unavailable for new bookings.',
         );
       }
-      const fromMs = Date.parse(String(vac!.awayFrom));
-      const toMs = Date.parse(String(vac!.returnOn)) + 86_400_000;
+      const awayYmd = normalizeDateToYmd(vac!.awayFrom);
+      const returnYmd = normalizeDateToYmd(vac!.returnOn);
+      const fromInstant = awayYmd ? buildIstInstant(awayYmd, 0) : null;
+      const returnStartInstant = returnYmd ? buildIstInstant(returnYmd, 0) : null;
+      const fromMs = fromInstant ? fromInstant.getTime() : NaN;
+      const toMs = returnStartInstant ? returnStartInstant.getTime() + 86_400_000 : NaN;
       if (
         Number.isFinite(fromMs) &&
         Number.isFinite(toMs) &&
@@ -377,7 +385,10 @@ export class RequestsService {
       throw new BadRequestException('Companion has no published positive rate.');
     }
 
-    const policy = resolveBookingPolicy(this.internalBridgeService?.getCachedMasterBundle?.()?.systemConfig);
+    const cachedBundle =
+      this.internalBridgeService?.getCachedMasterBundle?.() ??
+      (await this.internalBridgeService?.getMasterDataBundle?.()?.catch?.(() => null));
+    const policy = resolveBookingPolicy(cachedBundle?.systemConfig);
     const gapMinutes = policy.betweenSessionGapMinutes;
     const gapMs = gapMinutes * 60_000;
     const candidateSessions = await (this.prisma.session.findMany
@@ -638,6 +649,24 @@ export class RequestsService {
       return { success: true, updated: false, bookingId };
     }
 
+    if (paymentStatus === 'paid' && existing.paymentStatus !== 'paid') {
+      const payableStatuses = ['accepted', 'confirmed', 'in_progress'];
+      const currentStatus = String(existing.status || '').toLowerCase();
+      if (!payableStatuses.includes(currentStatus)) {
+        this.logger.warn(
+          `[S2S] Delayed paid status received for non-payable booking ${bookingId} (status=${currentStatus}); slot stays released and refund reconciliation is required.`,
+        );
+        return {
+          success: true,
+          updated: false,
+          refundRequired: true,
+          bookingId,
+          status: existing.status,
+          paymentStatus: existing.paymentStatus,
+        };
+      }
+    }
+
     const updated = await this.prisma.bookingRequest.update({
       where: { id: bookingId },
       data: { paymentStatus },
@@ -843,7 +872,10 @@ export class RequestsService {
       const acceptedEnd = req.status === 'counter_proposed'
         ? req.counterProposedEnd ?? req.proposedEnd
         : req.proposedEnd;
-      const policy = resolveBookingPolicy(this.internalBridgeService?.getCachedMasterBundle?.()?.systemConfig);
+      const cachedBundle =
+      this.internalBridgeService?.getCachedMasterBundle?.() ??
+      (await this.internalBridgeService?.getMasterDataBundle?.()?.catch?.(() => null));
+    const policy = resolveBookingPolicy(cachedBundle?.systemConfig);
       const gapMinutes = policy.betweenSessionGapMinutes;
       const gapMs = gapMinutes * 60_000;
       const candidateConflicts = await (tx.session.findMany
@@ -958,15 +990,50 @@ export class RequestsService {
         },
       });
 
-      // Find and auto-decline any competing pending requests for this companion that overlap this confirmed slot
-      const conflictingPendingRequests = await tx.bookingRequest.findMany({
+      // Find and auto-decline any competing pending requests for this companion that overlap this confirmed slot (with gapMs + counter times)
+      const conflictingPendingRaw = await tx.bookingRequest.findMany({
         where: {
           companionId,
           id: { not: requestId },
           status: { in: ['pending', 'counter_proposed'] },
-          proposedStart: { lt: acceptedEnd },
-          proposedEnd: { gt: acceptedStart },
+          OR: [
+            {
+              proposedStart: { lt: new Date(acceptedEnd.getTime() + gapMs) },
+              proposedEnd: { gt: new Date(acceptedStart.getTime() - gapMs) },
+            },
+            {
+              counterProposedStart: { lt: new Date(acceptedEnd.getTime() + gapMs) },
+              counterProposedEnd: { gt: new Date(acceptedStart.getTime() - gapMs) },
+            },
+          ],
         },
+        select: {
+          id: true,
+          status: true,
+          customerInitials: true,
+          proposedStart: true,
+          proposedEnd: true,
+          counterProposedStart: true,
+          counterProposedEnd: true,
+        },
+      });
+      const conflictingPendingRequests = (conflictingPendingRaw || []).filter((r: any) => {
+        const s =
+          r.status === 'counter_proposed' && r.counterProposedStart
+            ? new Date(r.counterProposedStart)
+            : new Date(r.proposedStart);
+        const e =
+          r.status === 'counter_proposed' && r.counterProposedEnd
+            ? new Date(r.counterProposedEnd)
+            : new Date(r.proposedEnd);
+        if (!Number.isFinite(s.getTime()) || !Number.isFinite(e.getTime())) return true;
+        return hasSessionGapConflict(
+          acceptedStart.getTime(),
+          acceptedEnd.getTime(),
+          s.getTime(),
+          e.getTime(),
+          gapMinutes,
+        );
       });
 
       if (conflictingPendingRequests.length > 0) {
@@ -1074,6 +1141,8 @@ export class RequestsService {
       sessionId: session.id,
       bookingRef: publicBookingRef,
       sessionPassCode,
+      acceptedAt: updated.respondedAt ? new Date(updated.respondedAt).toISOString() : undefined,
+      paymentDueAt: updated.expiresAt ? new Date(updated.expiresAt).toISOString() : undefined,
       message: 'Booking accepted! Session created successfully.',
     };
   }

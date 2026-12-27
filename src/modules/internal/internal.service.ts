@@ -298,10 +298,20 @@ export class InternalService {
 
     return {
       companions: sanitized,
-      total: searchable.length < companions.length ? searchable.length : total,
+      total:
+        searchable.length < companions.length
+          ? Math.max(sanitized.length, total - (companions.length - searchable.length))
+          : total,
       page,
       limit,
-      totalPages: Math.ceil(total / limit),
+      totalPages: Math.max(
+        1,
+        Math.ceil(
+          (searchable.length < companions.length
+            ? Math.max(sanitized.length, total - (companions.length - searchable.length))
+            : total) / limit,
+        ),
+      ),
     };
   }
 
@@ -353,6 +363,7 @@ export class InternalService {
         accountStatus: 'active',
         verificationStatus: 'approved',
         profileStatus: { in: ['approved', 'published'] },
+        deletedAt: null,
       },
       include: {
         weeklySchedules: true,
@@ -393,10 +404,22 @@ export class InternalService {
       }),
       this.prisma.bookingRequest.findMany({
         where: {
-          companionId, status: { in: ['pending', 'accepted', 'counter_proposed'] },
-          proposedStart: { lt: endTime }, proposedEnd: { gt: startTime },
+          companionId,
+          status: { in: ['pending', 'accepted', 'counter_proposed'] },
+          OR: [
+            { proposedStart: { lt: endTime }, proposedEnd: { gt: startTime } },
+            { counterProposedStart: { lt: endTime }, counterProposedEnd: { gt: startTime } },
+          ],
         },
-        select: { companionId: true, expiresAt: true, proposedStart: true, proposedEnd: true },
+        select: {
+          companionId: true,
+          status: true,
+          expiresAt: true,
+          proposedStart: true,
+          proposedEnd: true,
+          counterProposedStart: true,
+          counterProposedEnd: true,
+        },
       }),
     ]);
     const add = (id: string, start: Date, end: Date) => {
@@ -407,7 +430,18 @@ export class InternalService {
     for (const s of sessions) add(s.companionId ?? ids[0], s.scheduledStart, s.scheduledEnd);
     for (const r of requests) {
       if (!r.expiresAt || new Date(r.expiresAt).getTime() > Date.now()) {
-        add(r.companionId ?? ids[0], r.proposedStart, r.proposedEnd);
+        const startSlot =
+          r.status === 'counter_proposed' && r.counterProposedStart
+            ? r.counterProposedStart
+            : r.proposedStart;
+        const endSlot =
+          r.status === 'counter_proposed' && r.counterProposedEnd
+            ? r.counterProposedEnd
+            : r.proposedEnd;
+        add(r.companionId ?? ids[0], startSlot, endSlot);
+        if (r.status === 'counter_proposed' && r.counterProposedStart && r.counterProposedEnd) {
+          add(r.companionId ?? ids[0], r.proposedStart, r.proposedEnd);
+        }
       }
     }
     return byId;
@@ -1920,10 +1954,28 @@ export class InternalService {
     return { success: true, updated: true, ticketId: ticket.id, status: updated.status };
   }
 
+  private readonly recentChatRelayIds = new Map<string, number>();
+
   // ── S2S: Inbound Chat Message Relay from Customer Backend ──
-  async handleChatRelay(body: { bookingId: string; conversationId: string; message: any }) {
+  async handleChatRelay(body: { bookingId: string; conversationId: string; messageId?: string; message: any }) {
     if (!body?.bookingId) {
       throw new BadRequestException('bookingId is required for chat relay');
+    }
+    const dedupeId = body.messageId || body.message?.id;
+    if (typeof dedupeId === 'string' && dedupeId.trim()) {
+      const now = Date.now();
+      for (const [key, exp] of this.recentChatRelayIds.entries()) {
+        if (exp <= now) this.recentChatRelayIds.delete(key);
+      }
+      if (this.recentChatRelayIds.has(dedupeId)) {
+        return { success: true, skippedDuplicate: true };
+      }
+      this.recentChatRelayIds.set(dedupeId, now + 5 * 60 * 1000);
+      while (this.recentChatRelayIds.size > 2000) {
+        const oldest = this.recentChatRelayIds.keys().next().value;
+        if (oldest === undefined) break;
+        this.recentChatRelayIds.delete(oldest);
+      }
     }
     const session = await this.prisma.session.findFirst({
       where: {
