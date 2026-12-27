@@ -570,7 +570,7 @@ export class SessionsService {
       data: { status: 'pre_arrival' },
     });
     this.logger.log(`Session ${session.id} → pre_arrival`);
-    return this.toSessionResponse(updated);
+    return this.toSessionResponse({ ...updated, request: (updated as any)?.request ?? session?.request });
   }
 
   // ── POST /companion/sessions/:sessionId/checkin ───────────────────────────
@@ -616,7 +616,7 @@ export class SessionsService {
     // Create notification record
     await this.createNotification(companionId, 'session', 'Checked In at Venue', `You checked in at ${session.venueName}. Greet your customer!`, { sessionId: session.id });
 
-    return this.toSessionResponse(updated);
+    return this.toSessionResponse({ ...updated, request: (updated as any)?.request ?? session?.request });
   }
 
   // ── POST /companion/sessions/:sessionId/verify-customer ───────────────────
@@ -708,7 +708,7 @@ export class SessionsService {
       }).catch(() => this.logger.warn('Failed to sync session start to Customer Backend.'));
     }
 
-    return { ...this.toSessionResponse(updated), verified: true };
+    return { ...this.toSessionResponse({ ...updated, request: (updated as any)?.request ?? session?.request }), verified: true };
   }
 
   // ── POST /companion/sessions/:sessionId/verify-selfie ─────────────────────
@@ -1062,7 +1062,7 @@ export class SessionsService {
     this.notifyAdminLocationStop(session.requestId || session.id, companionId, 'session_ended_early').catch(() => {});
 
     return {
-      ...this.toSessionResponse(updated),
+      ...this.toSessionResponse({ ...updated, request: (updated as any)?.request ?? session?.request }),
       endCategory: category,
       confirmedEarning: 0,
       payoutBlocked: true,
@@ -1146,7 +1146,7 @@ export class SessionsService {
     this.notifyAdminLocationStop(session.requestId || session.id, companionId, 'session_cancelled').catch(() => {});
 
     return {
-      ...this.toSessionResponse(updated),
+      ...this.toSessionResponse({ ...updated, request: (updated as any)?.request ?? session?.request }),
       endCategory: category,
       confirmedEarning: 0,
       payoutBlocked: true,
@@ -1185,7 +1185,7 @@ export class SessionsService {
     );
     this.notifyAdminLocationStop(session.requestId || session.id, companionId, 'session_no_show').catch(() => {});
 
-    return this.toSessionResponse(updated);
+    return this.toSessionResponse({ ...updated, request: (updated as any)?.request ?? session?.request });
   }
 
   // ── POST /companion/sessions/:sessionId/complete ──────────────────────────
@@ -1247,7 +1247,7 @@ export class SessionsService {
     }
     this.notifyAdminLocationStop(session.requestId || session.id, companionId, 'session_completed').catch(() => {});
 
-    return this.toSessionResponse(updated);
+    return this.toSessionResponse({ ...updated, request: (updated as any)?.request ?? session?.request });
   }
 
   // ── POST /companion/sessions/:sessionId/notes ─────────────────────────────
@@ -1265,7 +1265,7 @@ export class SessionsService {
       where: { id: session.id },
       data: { notes: finalNotes },
     });
-    return this.toSessionResponse(updated);
+    return this.toSessionResponse({ ...updated, request: (updated as any)?.request ?? session?.request });
   }
 
   // ── POST /companion/sessions/:sessionId/rate-customer ─────────────────────
