@@ -29,6 +29,7 @@ describe('SessionGateway live-location and chat delivery', () => {
       lat: 19.076,
       lng: 72.8777,
       heading: 90,
+      consentGranted: true,
     });
     expect(locRes).toEqual({ success: true });
     expect(client.to).toHaveBeenCalledWith('session_sess-1');
@@ -64,12 +65,12 @@ describe('SessionGateway live-location and chat delivery', () => {
     };
 
     await expect(
-      gateway.handleLocationUpdate(client, { sessionId: 'sess-1', lat: 19.0, lng: 72.8 }),
+      gateway.handleLocationUpdate(client, { sessionId: 'sess-1', lat: 19.0, lng: 72.8, consentGranted: true }),
     ).rejects.toBeInstanceOf(WsException);
 
     client.rooms.add('session_sess-1');
     await expect(
-      gateway.handleLocationUpdate(client, { sessionId: 'sess-1', lat: 120, lng: 72.8 }),
+      gateway.handleLocationUpdate(client, { sessionId: 'sess-1', lat: 120, lng: 72.8, consentGranted: true }),
     ).rejects.toBeInstanceOf(WsException);
   });
 });

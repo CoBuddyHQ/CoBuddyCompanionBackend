@@ -41,6 +41,8 @@ export class InternalBridgeService {
   }
 
   private cachedMasterBundle: any = null;
+  private cachedMasterBundleAt = 0;
+  private readonly masterBundleTtlMs = 5 * 60 * 1000;
 
   /**
    * Fetches the complete master data bundle from Admin Backend.
@@ -59,15 +61,20 @@ export class InternalBridgeService {
       if (res.ok) {
         const json: any = await res.json();
         this.cachedMasterBundle = json.data || json;
+        this.cachedMasterBundleAt = Date.now();
         return this.cachedMasterBundle;
       }
     } catch (e: any) {
       this.logger.warn(`Failed to fetch master data bundle from Admin: ${e.message}`);
     }
-    return this.cachedMasterBundle;
+    return this.getCachedMasterBundle();
   }
 
   getCachedMasterBundle(): any {
+    if (!this.cachedMasterBundle) return null;
+    if (this.cachedMasterBundleAt && Date.now() - this.cachedMasterBundleAt > this.masterBundleTtlMs) {
+      return null;
+    }
     return this.cachedMasterBundle;
   }
 

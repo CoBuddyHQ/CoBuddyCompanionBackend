@@ -168,7 +168,20 @@ export class SessionGateway
       client,
       payload?.sessionId,
     );
-    if (payload.consentGranted === false) {
+    if (payload.consentGranted !== true) {
+      this.lastLocationEmitMs.delete(payload.sessionId);
+      this.lastLocationPingTs.delete(payload.sessionId);
+      client.to(`session_${payload.sessionId}`).emit('companion_location_stopped', {
+        sessionId: payload.sessionId,
+        reason: 'consent_revoked',
+      });
+      return { success: true, stopped: true };
+    }
+    const compSettings = await this.prisma.companionSettings?.findUnique?.({
+      where: { companionId: companion.sub },
+      select: { locationTracking: true },
+    });
+    if (compSettings && compSettings.locationTracking === false) {
       this.lastLocationEmitMs.delete(payload.sessionId);
       this.lastLocationPingTs.delete(payload.sessionId);
       client.to(`session_${payload.sessionId}`).emit('companion_location_stopped', {
@@ -207,6 +220,14 @@ export class SessionGateway
     const prevPing = this.lastLocationPingTs.get(payload.sessionId) ?? 0;
     if (pingDate.getTime() <= prevPing) {
       return { success: true, accepted: false, reason: 'stale_or_out_of_order_ping' };
+    }
+    if (this.lastLocationEmitMs.size > 5000) {
+      const oldestEmit = this.lastLocationEmitMs.keys().next().value;
+      if (oldestEmit) this.lastLocationEmitMs.delete(oldestEmit);
+    }
+    if (this.lastLocationPingTs.size > 5000) {
+      const oldestPing = this.lastLocationPingTs.keys().next().value;
+      if (oldestPing) this.lastLocationPingTs.delete(oldestPing);
     }
     this.lastLocationEmitMs.set(payload.sessionId, nowMs);
     this.lastLocationPingTs.set(payload.sessionId, pingDate.getTime());

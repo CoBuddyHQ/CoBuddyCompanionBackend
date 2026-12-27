@@ -18,6 +18,7 @@ import {
   resolveBookingPolicy,
 } from '../availability/booking-policy.util';
 import { recordPendingCompanionCallSignal } from '../sessions/call-ice.util';
+import { calculateHaversineKm as computeHaversineKm } from '../maps/geo.util';
 import {
   addDaysYmd,
   buildCompanionServicesAndPricing,
@@ -730,14 +731,7 @@ export class InternalService {
 
   // ── SANITIZE PUBLIC COMPANION PROFILE ─────────────────────────────────────
   private calculateHaversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
-    const toRad = (deg: number) => (deg * Math.PI) / 180;
-    const dLat = toRad(lat2 - lat1);
-    const dLng = toRad(lng2 - lng1);
-    const a =
-      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-      Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
-    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-    return Number((6371 * c).toFixed(1));
+    return Number(computeHaversineKm(lat1, lng1, lat2, lng2).toFixed(1));
   }
 
   private sanitizeCompanionPublic(
