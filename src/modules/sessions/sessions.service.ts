@@ -42,6 +42,11 @@ export class SessionsService {
   private reviewSyncRunning = false;
   private readonly lastReconciledStatuses = new Map<string, string>();
   private readonly lastLocationTimestampBySession = new Map<string, number>();
+  private readonly locationConsentRevokedSessions = new Set<string>();
+  private readonly lastValidPingBySession = new Map<
+    string,
+    { latitude: number; longitude: number; accuracy: number | null; timestamp: string; pingMs: number }
+  >();
   private extensionExpiryRunning = false;
   private reminderCronRunning = false;
 
@@ -1062,6 +1067,8 @@ export class SessionsService {
           : 'COMPANION_ENDED_EARLY_REVIEW',
       }).catch(() => this.logger.warn('Failed to sync early end to Customer Backend.'));
     }
+    this.locationConsentRevokedSessions.add(session.id);
+    this.lastValidPingBySession.delete(session.id);
     this.notifyAdminLocationStop(session.requestId || session.id, companionId, 'session_ended_early').catch(() => {});
 
     return {
@@ -1146,6 +1153,8 @@ export class SessionsService {
         sourceEvent: isVoluntary ? 'COMPANION_CANCELLED_SESSION' : 'COMPANION_CANCELLED_REVIEW',
       }).catch(() => this.logger.warn('Failed to sync session cancellation to Customer Backend.'));
     }
+    this.locationConsentRevokedSessions.add(session.id);
+    this.lastValidPingBySession.delete(session.id);
     this.notifyAdminLocationStop(session.requestId || session.id, companionId, 'session_cancelled').catch(() => {});
 
     return {
@@ -1186,6 +1195,8 @@ export class SessionsService {
       `No-show reported for your session at ${session.venueName}. Our team will review within 24h.`,
       { sessionId: session.id },
     );
+    this.locationConsentRevokedSessions.add(session.id);
+    this.lastValidPingBySession.delete(session.id);
     this.notifyAdminLocationStop(session.requestId || session.id, companionId, 'session_no_show').catch(() => {});
 
     return this.toSessionResponse({ ...updated, request: (updated as any)?.request ?? session?.request });
@@ -1248,6 +1259,8 @@ export class SessionsService {
         sourceEvent: 'COMPANION_COMPLETED_SESSION',
       }).catch(() => this.logger.warn('Failed to sync session completion to Customer Backend.'));
     }
+    this.locationConsentRevokedSessions.add(session.id);
+    this.lastValidPingBySession.delete(session.id);
     this.notifyAdminLocationStop(session.requestId || session.id, companionId, 'session_completed').catch(() => {});
 
     return this.toSessionResponse({ ...updated, request: (updated as any)?.request ?? session?.request });
@@ -1773,10 +1786,17 @@ export class SessionsService {
   async updateLocation(companionId: string, sessionId: string, dto: UpdateSessionLocationDto) {
     const session = await this.findSessionOrThrow(companionId, sessionId);
     if (!['pre_arrival', 'checked_in', 'active', 'extending'].includes(session.status)) {
+      this.lastValidPingBySession.delete(session.id);
+      this.locationConsentRevokedSessions.add(session.id);
       throw new ConflictException('Live location sharing is restricted to active sessions.');
     }
     if (dto.consentGranted === false) {
+      this.lastValidPingBySession.delete(session.id);
+      this.locationConsentRevokedSessions.add(session.id);
       return this.stopLocationSharing(companionId, sessionId, 'consent_revoked');
+    }
+    if (this.locationConsentRevokedSessions.has(session.id)) {
+      throw new ConflictException('Live location sharing was revoked or stopped for this session.');
     }
     if (dto.consentGranted !== true) {
       throw new BadRequestException('Explicit live location sharing consent is required.');
@@ -1845,11 +1865,20 @@ export class SessionsService {
     }
 
     this.lastLocationTimestampBySession.set(rolePingKey, pingMs);
+    this.lastValidPingBySession.set(session.id, {
+      latitude,
+      longitude,
+      accuracy: dto.accuracy ?? null,
+      timestamp: pingDate.toISOString(),
+      pingMs,
+    });
+    const adminAcceptedAt = new Date().toISOString();
     // Awaited bounded S2S relay to Customer booking-scoped Socket.IO room so sender sees honest delivery state.
     const customerApiUrl = (process.env.CUSTOMER_API_URL || '').replace(/\/+$/, '');
+    const customerRelayConfigured = Boolean(customerApiUrl && internalToken);
     let customerDelivered = false;
     let customerDeliveredAt: string | null = null;
-    if (customerApiUrl && internalToken) {
+    if (customerRelayConfigured) {
       try {
         const relayRes = await fetch(`${customerApiUrl}/api/v1/internal/chat/location-relay`, {
           method: 'POST',
@@ -1876,12 +1905,18 @@ export class SessionsService {
     }
     return {
       success: true,
-      accepted: true,
+      accepted: customerRelayConfigured ? customerDelivered : true,
+      adminAccepted: true,
+      adminAcceptedAt,
       adminReceived: true,
-      adminReceivedAt: new Date().toISOString(),
+      adminReceivedAt: adminAcceptedAt,
       customerDelivered,
       customerDeliveredAt,
-      deliveryStatus: customerDelivered ? 'delivered' : 'admin_only_customer_pending',
+      deliveryStatus: !customerRelayConfigured
+        ? 'admin_only_customer_unconfigured'
+        : customerDelivered
+          ? 'delivered'
+          : 'admin_only_customer_pending',
       lat: latitude,
       lng: longitude,
       latitude,
@@ -1891,8 +1926,15 @@ export class SessionsService {
     };
   }
 
+  getLatestValidPing(sessionId: string) {
+    if (this.locationConsentRevokedSessions.has(sessionId)) return null;
+    return this.lastValidPingBySession.get(sessionId) ?? null;
+  }
+
   async stopLocationSharing(companionId: string, sessionId: string, reason = 'stopped_by_user') {
     const session = await this.findSessionOrThrow(companionId, sessionId);
+    this.locationConsentRevokedSessions.add(session.id);
+    this.lastValidPingBySession.delete(session.id);
     const adminSynced = await this.notifyAdminLocationStop(
       session.requestId || session.id,
       companionId,
@@ -2164,7 +2206,7 @@ export class SessionsService {
       bonusEarning: Number(session.bonusEarning),
       estimatedTotal: Number(session.estimatedTotal),
       confirmedEarning: session.confirmedEarning ? Number(session.confirmedEarning) : null,
-      paymentStatus: session.request?.paymentStatus ?? 'pending',
+      paymentStatus: session.request?.paymentStatus ?? session.paymentStatus ?? null,
       checkInTime: session.checkInTime?.toISOString() ?? null,
       checkOutTime: session.checkOutTime?.toISOString() ?? null,
       completedAt: session.completedAt?.toISOString() ?? null,
