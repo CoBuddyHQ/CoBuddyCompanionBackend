@@ -844,11 +844,67 @@ export class InternalService {
         : {};
     const indefiniteVacation =
       c.vacationMode?.enabled === true && (!c.vacationMode?.awayFrom || !c.vacationMode?.returnOn);
-    const acceptsScheduled =
+    const timeZone = 'Asia/Kolkata';
+    const todayYmd = normalizeDateToYmd(new Date(), timeZone) || new Date().toISOString().slice(0, 10);
+    const vacAwayYmd = c.vacationMode?.enabled ? normalizeDateToYmd(c.vacationMode.awayFrom, timeZone) : null;
+    const vacReturnYmd = c.vacationMode?.enabled ? normalizeDateToYmd(c.vacationMode.returnOn, timeZone) : null;
+    const rawOverrides = Array.isArray(c.dateOverrides) ? c.dateOverrides : [];
+    const activeWeekDays = availabilitySlots.filter((w) => w.active !== false);
+    const hasPublishedWeeklySchedule =
+      (Array.isArray(c.weeklySchedules) && c.weeklySchedules.length > 0) ||
+      availabilitySlots.length > 0;
+    let openScheduledDaysInNext7 = 0;
+    let all7DaysOnVacation = Boolean(c.vacationMode?.enabled && indefiniteVacation);
+    if (!indefiniteVacation && validHourlyRate !== null) {
+      let vacCount = 0;
+      for (let i = 0; i < 7; i += 1) {
+        const ymd = addDaysYmd(todayYmd, i);
+        const dayShort = getDayShortInTimeZone(ymd, timeZone).toLowerCase();
+        const inVac =
+          c.vacationMode?.enabled === true &&
+          (!vacAwayYmd || ymd >= vacAwayYmd) &&
+          (!vacReturnYmd || ymd <= vacReturnYmd);
+        if (inVac) {
+          vacCount += 1;
+          continue;
+        }
+        const ov = rawOverrides.find((o: any) => normalizeDateToYmd(o?.date, timeZone) === ymd);
+        if (ov?.isBlocked) continue;
+        if (ov && !ov.isBlocked && ov.startTime && ov.endTime) {
+          openScheduledDaysInNext7 += 1;
+          continue;
+        }
+        if (hasPublishedWeeklySchedule) {
+          const dayMatches = activeWeekDays.some(
+            (w) => String(w.day || '').trim().toLowerCase().slice(0, 3) === dayShort.slice(0, 3),
+          );
+          if (dayMatches) openScheduledDaysInNext7 += 1;
+        } else {
+          openScheduledDaysInNext7 += 1;
+        }
+      }
+      if (vacCount === 7) all7DaysOnVacation = true;
+    }
+    const hasUpcomingScheduledSlots = validHourlyRate !== null && openScheduledDaysInNext7 > 0;
+    const scheduledOptedIn =
       (c.accountStatus === undefined || c.accountStatus === null || c.accountStatus === 'active') &&
       (c.verificationStatus === undefined || c.verificationStatus === null || c.verificationStatus === 'approved') &&
       !indefiniteVacation &&
+      !all7DaysOnVacation &&
       wp.acceptScheduledBookings !== false;
+    const acceptsScheduled = scheduledOptedIn && hasUpcomingScheduledSlots;
+    const isBookable = onlineNow || acceptsScheduled;
+    const effectiveUnavailableReason = onlineNow
+      ? null
+      : isBookable
+        ? unavailableReason
+        : all7DaysOnVacation || indefiniteVacation
+          ? 'vacation_mode'
+          : wp.acceptScheduledBookings === false
+            ? 'scheduled_disabled'
+            : !hasUpcomingScheduledSlots
+              ? 'no_upcoming_slots'
+              : unavailableReason;
     const liveLoc = wp.liveLocation;
     const liveLocMs = liveLoc?.updatedAt ? new Date(liveLoc.updatedAt).getTime() : NaN;
     const hasFreshLiveGps =
@@ -865,7 +921,7 @@ export class InternalService {
         : null;
     const lastActive = onlineNow
       ? 'Online'
-      : unavailableReason === 'vacation_mode'
+      : effectiveUnavailableReason === 'vacation_mode'
         ? 'On Vacation'
         : c.lastActiveAt
           ? `Last active ${new Date(c.lastActiveAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}`
@@ -897,11 +953,12 @@ export class InternalService {
       responseTime: null,
       isAvailable: onlineNow,
       isOnline: onlineNow,
-      isBookable: onlineNow || acceptsScheduled,
+      isBookable,
       isBookNowAvailable: onlineNow,
       acceptsBookNow: onlineNow,
       acceptsScheduled,
-      unavailableReason,
+      hasUpcomingScheduledSlots,
+      unavailableReason: effectiveUnavailableReason,
       lastActive,
       photoUrl: c.photoUrl || null,
       verificationStatus: c.verificationStatus || null,
