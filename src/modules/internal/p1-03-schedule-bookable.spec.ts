@@ -57,18 +57,54 @@ describe('P1 #03: Decouple Book Now online status from Schedule Later bookabilit
     expect(picker.days.some(day => day.slots.some(slot => slot.available))).toBe(false);
   });
 
-  it('applies 45 vs 50 minutes of lead time and accepts the exact cutoff', () => {
+  it('applies strict v2 Book Now (online + 60-120m + 15m steps + no cross-midnight) and scheduled exact cutoff', () => {
     jest.useFakeTimers();
     try {
       const service = new InternalService({} as any, {} as any);
-      const first = (bookingMode: string) => (service as any).buildAvailability(
+      const offlineFirst = (bookingMode: string) => (service as any).buildAvailability(
         makeBase(), null, [], { bookingMode, startDate: '2027-01-02', days: 1 },
-      ).days[0].slots[0].available;
+      );
       jest.setSystemTime(new Date('2027-01-02T08:13:00+05:30'));
-      expect(first('scheduled')).toBe(false);
-      expect(first('book_now')).toBe(true);
+      expect(offlineFirst('scheduled').days[0].slots[0].available).toBe(false);
+      // Offline companion cannot accept Book Now even with weekly schedule.
+      const offlineNow = offlineFirst('book_now');
+      expect(offlineNow.reasonCode).toBe('OFFLINE');
+      expect(offlineNow.days[0].slots).toHaveLength(0);
+
       jest.setSystemTime(new Date('2027-01-02T08:10:00+05:30'));
-      expect(first('scheduled')).toBe(true);
+      expect(offlineFirst('scheduled').days[0].slots[0].available).toBe(true);
+
+      // Online companion at 3:00 PM IST gets 15-min steps 4:00 PM .. 5:00 PM (and days.length === 1).
+      const online = makeBase({
+        isOnline: true,
+        isAvailable: true,
+        lastActiveAt: new Date('2027-01-02T15:00:00+05:30'),
+      });
+      jest.setSystemTime(new Date('2027-01-02T15:00:00+05:30'));
+      const nowAvail = (service as any).buildAvailability(
+        online, null, [], { bookingMode: 'book_now', days: 7, durationHours: 1 },
+      );
+      expect(nowAvail.days).toHaveLength(1);
+      expect(nowAvail.timezone).toBe('Asia/Kolkata');
+      expect(nowAvail.policyVersion).toBe('booking-policy-v2');
+      expect(nowAvail.days[0].slots.map((s: any) => s.time)).toEqual([
+        '04:00 PM',
+        '04:15 PM',
+        '04:30 PM',
+        '04:45 PM',
+        '05:00 PM',
+      ]);
+      expect(nowAvail.nextAvailableStart).toBe(nowAvail.days[0].slots[0].isoStart);
+
+      // 23:59 IST with Book Now never spills into tomorrow.
+      jest.setSystemTime(new Date('2027-01-02T23:59:00+05:30'));
+      const late = (service as any).buildAvailability(
+        { ...online, lastActiveAt: new Date('2027-01-02T23:59:00+05:30') },
+        null, [], { bookingMode: 'book_now', days: 7, durationHours: 1 },
+      );
+      expect(late.days).toHaveLength(1);
+      expect(late.days[0].slots).toHaveLength(0);
+      expect(late.reasonCode).toBe('NO_NEAR_SLOT');
     } finally {
       jest.useRealTimers();
     }

@@ -84,6 +84,8 @@ export class CreateInternalBookingRequestDto {
   proposedEnd: string;
 
   @IsNumber()
+  @Min(60)
+  @Max(480)
   durationMinutes: number;
 
   @IsOptional()

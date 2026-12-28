@@ -291,7 +291,13 @@ export class PaymentsService {
       throw new BadRequestException('Invalid webhook signature');
     }
 
-    const event = JSON.parse(rawBody.toString());
+    let event: any;
+    try {
+      event = JSON.parse(rawBody.toString());
+    } catch {
+      this.logger.warn('Webhook JSON payload invalid — rejecting');
+      throw new BadRequestException('Invalid webhook JSON payload');
+    }
     this.logger.log(`Razorpay webhook: ${event.event}`);
     const isPayoutEvent = String(event.event || '').startsWith('payout.');
     if (isPayoutEvent && payoutCfg.explicitModeConfigured && payoutCfg.webhookSecret) {

@@ -1,7 +1,12 @@
 import {
+  BOOKING_POLICY_VERSION,
+  DEFAULT_BOOKING_POLICY,
+  evaluateBookingTiming,
   getPaymentHoldMinutesForMode,
   hasSessionGapConflict,
   inferBookingMode,
+  isAllowedDurationHours,
+  resolveBookingPolicy,
 } from './booking-policy.util';
 
 describe('Companion booking-policy.util', () => {
@@ -24,5 +29,19 @@ describe('Companion booking-policy.util', () => {
     const e1 = Date.parse('2026-12-26T09:00:00.000Z');
     expect(hasSessionGapConflict(Date.parse('2026-12-26T09:30:00.000Z'), Date.parse('2026-12-26T10:30:00.000Z'), s1, e1, 30)).toBe(false);
     expect(hasSessionGapConflict(Date.parse('2026-12-26T09:29:00.000Z'), Date.parse('2026-12-26T10:29:00.000Z'), s1, e1, 30)).toBe(true);
+  });
+
+  it('enforces booking-policy-v2 Book Now today/lead/window/cross-midnight & duration rules', () => {
+    expect(DEFAULT_BOOKING_POLICY.policyVersion).toBe(BOOKING_POLICY_VERSION);
+    expect(isAllowedDurationHours(2)).toBe(true);
+    expect(isAllowedDurationHours(4)).toBe(false);
+
+    const now = new Date('2026-12-27T09:30:00.000Z'); // 15:00 IST
+    expect(evaluateBookingTiming(new Date(now.getTime() + 59 * 60_000), now, DEFAULT_BOOKING_POLICY, 'book_now', 1).ok).toBe(false);
+    expect(evaluateBookingTiming(new Date(now.getTime() + 60 * 60_000), now, DEFAULT_BOOKING_POLICY, 'book_now', 1).ok).toBe(true);
+    expect(evaluateBookingTiming(new Date(now.getTime() + 135 * 60_000), now, DEFAULT_BOOKING_POLICY, 'book_now', 1).ok).toBe(false);
+    expect(evaluateBookingTiming(new Date('2026-12-28T09:30:00.000Z'), now, DEFAULT_BOOKING_POLICY, 'book_now', 1).ok).toBe(false);
+    expect(evaluateBookingTiming(new Date('2026-12-27T17:45:00.000Z'), new Date('2026-12-27T16:45:00.000Z'), DEFAULT_BOOKING_POLICY, 'book_now', 2).ok).toBe(false);
+    expect(resolveBookingPolicy({ booking: { timezone: 'Bad/TZ' } }).timezone).toBe('Asia/Kolkata');
   });
 });

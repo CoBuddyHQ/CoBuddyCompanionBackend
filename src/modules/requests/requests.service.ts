@@ -17,9 +17,11 @@ import {
 import {
   resolveBookingPolicy,
   computePaymentDueAt,
+  evaluateBookingTiming,
   getPaymentHoldMinutesForMode,
   hasSessionGapConflict,
   inferBookingMode,
+  isAllowedDurationHours,
 } from '../availability/booking-policy.util';
 
 @Injectable()
@@ -145,6 +147,8 @@ export class RequestsService {
       proposedStart: r.proposedStart.toISOString(),
       proposedEnd: r.proposedEnd.toISOString(),
       durationMinutes: r.durationMinutes,
+      bookingMode: r.bookingMode ?? undefined,
+      paymentHoldMinutes: r.paymentHoldMinutes ?? undefined,
       language: r.language,
       estimatedEarning: Number(r.estimatedEarning),
       matchScore: r.matchScore,
@@ -327,7 +331,36 @@ export class RequestsService {
     if (!companion) {
       throw new NotFoundException(`Companion with ID ${dto.companionId} is not eligible for a booking`);
     }
-    const bookingMode = inferBookingMode(proposedStart, now, (dto as any).bookingMode);
+    const cachedBundle =
+      this.internalBridgeService?.getCachedMasterBundle?.() ??
+      (await this.internalBridgeService?.getMasterDataBundle?.()?.catch?.(() => null));
+    const policy = resolveBookingPolicy(cachedBundle?.systemConfig);
+
+    const requestedDurationHours = (proposedEnd.getTime() - proposedStart.getTime()) / 3_600_000;
+    const explicitMode =
+      (dto as any).bookingMode === 'book_now' || (dto as any).bookingMode === 'scheduled'
+        ? ((dto as any).bookingMode as 'book_now' | 'scheduled')
+        : undefined;
+    const bookingMode = inferBookingMode(
+      proposedStart,
+      now,
+      explicitMode,
+      policy.bookNowMaxHoursAway,
+    );
+
+    if (explicitMode === 'book_now') {
+      const timingEval = evaluateBookingTiming(
+        proposedStart,
+        now,
+        policy,
+        'book_now',
+        requestedDurationHours,
+      );
+      if (timingEval.ok === false) {
+        throw new BadRequestException({ message: timingEval.message, code: timingEval.code });
+      }
+    }
+
     if (bookingMode === 'book_now') {
       // Book Now requires companion to be genuinely online & free right now.
       if (!isCompanionCurrentlyOnline(companion)) {
@@ -385,10 +418,6 @@ export class RequestsService {
       throw new BadRequestException('Companion has no published positive rate.');
     }
 
-    const cachedBundle =
-      this.internalBridgeService?.getCachedMasterBundle?.() ??
-      (await this.internalBridgeService?.getMasterDataBundle?.()?.catch?.(() => null));
-    const policy = resolveBookingPolicy(cachedBundle?.systemConfig);
     const gapMinutes = policy.betweenSessionGapMinutes;
     const gapMs = gapMinutes * 60_000;
     const candidateSessions = await (this.prisma.session.findMany
@@ -430,33 +459,48 @@ export class RequestsService {
       ? this.prisma.bookingRequest.findMany({
           where: {
             companionId: dto.companionId,
-            status: 'pending',
-            proposedStart: { lt: new Date(proposedEnd.getTime() + gapMs) },
-            proposedEnd: { gt: new Date(proposedStart.getTime() - gapMs) },
+            status: { in: ['pending', 'accepted', 'counter_proposed'] },
+            OR: [
+              {
+                proposedStart: { lt: new Date(proposedEnd.getTime() + gapMs) },
+                proposedEnd: { gt: new Date(proposedStart.getTime() - gapMs) },
+              },
+              {
+                counterProposedStart: { lt: new Date(proposedEnd.getTime() + gapMs) },
+                counterProposedEnd: { gt: new Date(proposedStart.getTime() - gapMs) },
+              },
+            ],
             expiresAt: { gt: now },
           },
-          select: { id: true, proposedStart: true, proposedEnd: true },
+          select: {
+            id: true,
+            status: true,
+            proposedStart: true,
+            proposedEnd: true,
+            counterProposedStart: true,
+            counterProposedEnd: true,
+          },
         })
       : this.prisma.bookingRequest.findFirst({
           where: {
             companionId: dto.companionId,
-            status: 'pending',
+            status: { in: ['pending', 'accepted', 'counter_proposed'] },
             proposedStart: { lt: proposedEnd },
             proposedEnd: { gt: proposedStart },
             expiresAt: { gt: now },
           },
         }).then((r: any) => (r ? [r] : [])));
-    const overlappingRequest = (candidatePending || []).find((r: any) =>
-      r?.proposedStart && r?.proposedEnd
-        ? hasSessionGapConflict(
-            proposedStart.getTime(),
-            proposedEnd.getTime(),
-            new Date(r.proposedStart).getTime(),
-            new Date(r.proposedEnd).getTime(),
-            gapMinutes,
-          )
-        : Boolean(r),
-    );
+    const overlappingRequest = (candidatePending || []).find((r: any) => {
+      const checkWindows: Array<[Date, Date]> = [];
+      if (r?.proposedStart && r?.proposedEnd) checkWindows.push([new Date(r.proposedStart), new Date(r.proposedEnd)]);
+      if (r?.status === 'counter_proposed' && r?.counterProposedStart && r?.counterProposedEnd) {
+        checkWindows.push([new Date(r.counterProposedStart), new Date(r.counterProposedEnd)]);
+      }
+      if (checkWindows.length === 0) return Boolean(r);
+      return checkWindows.some(([s, e]) =>
+        hasSessionGapConflict(proposedStart.getTime(), proposedEnd.getTime(), s.getTime(), e.getTime(), gapMinutes),
+      );
+    });
     if (overlappingRequest) {
       throw new ConflictException('Companion already has an overlapping pending request.');
     }
@@ -1194,13 +1238,112 @@ export class RequestsService {
   // ── POST /companion/requests/:requestId/counter ───────────────────────────
   async counterPropose(companionId: string, requestId: string, newStart: string, newEnd: string) {
     const req = await this.findPendingOrThrow(companionId, requestId);
+    const startDate = new Date(newStart);
+    const endDate = new Date(newEnd);
+    const now = new Date();
+    if (!Number.isFinite(startDate.getTime()) || !Number.isFinite(endDate.getTime())) {
+      throw new BadRequestException('Counter-proposal start and end times must be valid ISO dates.');
+    }
+    if (endDate.getTime() <= startDate.getTime()) {
+      throw new BadRequestException('Counter-proposal end time must be after the start time.');
+    }
+    const durationHours = (endDate.getTime() - startDate.getTime()) / 3_600_000;
+    const cachedBundle =
+      this.internalBridgeService?.getCachedMasterBundle?.() ??
+      (await this.internalBridgeService?.getMasterDataBundle?.()?.catch?.(() => null));
+    const policy = resolveBookingPolicy(cachedBundle?.systemConfig);
+    if (!isAllowedDurationHours(durationHours, policy)) {
+      throw new BadRequestException(
+        `Counter-proposal duration must be one of: ${(policy.durationOptionsHours || [1, 2, 3]).join(', ')} hour(s).`,
+      );
+    }
+    const timingEval = evaluateBookingTiming(
+      startDate,
+      now,
+      policy,
+      'scheduled',
+      durationHours,
+    );
+    if (timingEval.ok === false) {
+      throw new BadRequestException({ message: timingEval.message, code: timingEval.code });
+    }
+    const gapMinutes = policy.betweenSessionGapMinutes;
+    const gapMs = gapMinutes * 60_000;
+    const sessions = (await this.prisma.session?.findMany?.({
+      where: {
+        companionId,
+        status: { in: ['upcoming', 'pre_arrival', 'checked_in', 'active', 'extending'] },
+        scheduledStart: { lt: new Date(endDate.getTime() + gapMs) },
+        scheduledEnd: { gt: new Date(startDate.getTime() - gapMs) },
+      },
+      select: { id: true, scheduledStart: true, scheduledEnd: true },
+    })) || [];
+    const sessionConflict = sessions.some((s: any) =>
+      hasSessionGapConflict(
+        startDate.getTime(),
+        endDate.getTime(),
+        new Date(s.scheduledStart).getTime(),
+        new Date(s.scheduledEnd).getTime(),
+        gapMinutes,
+      ),
+    );
+    if (sessionConflict) {
+      throw new ConflictException(
+        `Counter-proposal conflicts with another session within the ${gapMinutes}-minute gap window.`,
+      );
+    }
+    const otherReqs = (await this.prisma.bookingRequest?.findMany?.({
+      where: {
+        companionId,
+        id: { not: req.id },
+        status: { in: ['pending', 'accepted', 'counter_proposed'] },
+        expiresAt: { gt: now },
+      },
+      select: {
+        id: true,
+        status: true,
+        proposedStart: true,
+        proposedEnd: true,
+        counterProposedStart: true,
+        counterProposedEnd: true,
+      },
+    })) || [];
+    const reqConflict = otherReqs.some((r: any) => {
+      const s = r.status === 'counter_proposed' && r.counterProposedStart ? r.counterProposedStart : r.proposedStart;
+      const e = r.status === 'counter_proposed' && r.counterProposedEnd ? r.counterProposedEnd : r.proposedEnd;
+      return (
+        hasSessionGapConflict(
+          startDate.getTime(),
+          endDate.getTime(),
+          new Date(s).getTime(),
+          new Date(e).getTime(),
+          gapMinutes,
+        ) ||
+        (r.status === 'counter_proposed' &&
+          r.counterProposedStart &&
+          r.counterProposedEnd &&
+          hasSessionGapConflict(
+            startDate.getTime(),
+            endDate.getTime(),
+            new Date(r.proposedStart).getTime(),
+            new Date(r.proposedEnd).getTime(),
+            gapMinutes,
+          ))
+      );
+    });
+    if (reqConflict) {
+      throw new ConflictException(
+        `Counter-proposal conflicts with another active request within the ${gapMinutes}-minute gap window.`,
+      );
+    }
+
     const updated = await this.prisma.bookingRequest.update({
       where: { id: requestId },
       data: {
         status: 'counter_proposed',
-        counterProposedStart: new Date(newStart),
-        counterProposedEnd: new Date(newEnd),
-        respondedAt: new Date(),
+        counterProposedStart: startDate,
+        counterProposedEnd: endDate,
+        respondedAt: now,
       },
     });
 

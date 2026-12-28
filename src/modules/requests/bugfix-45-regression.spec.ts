@@ -25,52 +25,58 @@ describe('45-bug audit regressions (Companion BE)', () => {
   });
 
   it('P1 #11: vacation overlap parses dates in IST instead of UTC', async () => {
-    const awayFrom = '2026-12-28';
-    const returnOn = '2026-12-28';
-    const prisma: any = {
-      companion: {
-        findFirst: jest.fn().mockResolvedValue({
-          id: 'comp-1',
-          accountStatus: 'active',
-          verificationStatus: 'approved',
-          profileStatus: 'published',
-          hourlyRate: 999,
-          workPreferences: { acceptScheduledBookings: true },
-          vacationMode: { enabled: true },
-        }),
-      },
-      vacationMode: {
-        findUnique: jest.fn().mockResolvedValue({ enabled: true, awayFrom, returnOn }),
-      },
-      session: {
-        findMany: jest.fn().mockResolvedValue([]),
-        findFirst: jest.fn().mockResolvedValue(null),
-      },
-      bookingRequest: {
-        findUnique: jest.fn().mockResolvedValue(null),
-        create: jest.fn(),
-      },
-    };
-    const service = new RequestsService(prisma, {} as any);
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date('2026-12-27T12:00:00.000Z'));
+    try {
+      const awayFrom = '2026-12-28';
+      const returnOn = '2026-12-28';
+      const prisma: any = {
+        companion: {
+          findFirst: jest.fn().mockResolvedValue({
+            id: 'comp-1',
+            accountStatus: 'active',
+            verificationStatus: 'approved',
+            profileStatus: 'published',
+            hourlyRate: 999,
+            workPreferences: { acceptScheduledBookings: true },
+            vacationMode: { enabled: true },
+          }),
+        },
+        vacationMode: {
+          findUnique: jest.fn().mockResolvedValue({ enabled: true, awayFrom, returnOn }),
+        },
+        session: {
+          findMany: jest.fn().mockResolvedValue([]),
+          findFirst: jest.fn().mockResolvedValue(null),
+        },
+        bookingRequest: {
+          findUnique: jest.fn().mockResolvedValue(null),
+          create: jest.fn(),
+        },
+      };
+      const service = new RequestsService(prisma, {} as any);
 
-    // 2026-12-28 00:30 IST = 2026-12-27T19:00:00Z -> MUST overlap vacation!
-    await expect(
-      service.createInternalRequest({
-        companionId: 'comp-1',
-        bookingId: 'bk-vac-ist',
-        customerBookingId: 'bk-vac-ist',
-        customerName: 'A',
-        activityName: 'Coffee',
-        venueName: 'Cafe',
-        proposedStart: '2026-12-27T19:00:00.000Z',
-        proposedEnd: '2026-12-27T20:00:00.000Z',
-        durationHours: 1,
-        bookingMode: 'scheduled',
-        expiresAt: new Date(Date.now() + 3600_000).toISOString(),
-        customerSafetyConsent: true,
-        estimatedEarning: 800,
-      } as any),
-    ).rejects.toThrow(/vacation/i);
+      // 2026-12-28 00:30 IST = 2026-12-27T19:00:00Z -> MUST overlap vacation!
+      await expect(
+        service.createInternalRequest({
+          companionId: 'comp-1',
+          bookingId: 'bk-vac-ist',
+          customerBookingId: 'bk-vac-ist',
+          customerName: 'A',
+          activityName: 'Coffee',
+          venueName: 'Cafe',
+          proposedStart: '2026-12-27T19:00:00.000Z',
+          proposedEnd: '2026-12-27T20:00:00.000Z',
+          durationHours: 1,
+          bookingMode: 'scheduled',
+          expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+          customerSafetyConsent: true,
+          estimatedEarning: 800,
+        } as any),
+      ).rejects.toThrow(/vacation/i);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('P2 #24, #26 & #27: counter_proposed busy windows, chat relay dedupe, and deletedAt: null on availability', async () => {

@@ -13,10 +13,13 @@ import {
   isCompanionCurrentlyOnline,
 } from '../availability/presence.util';
 import {
+  BOOKING_POLICY_VERSION,
   DEFAULT_BOOKING_POLICY,
-  hasSessionGapConflict,
+  getLocalCalendarDayIndex,
   getPaymentHoldMinutesForMode,
+  hasSessionGapConflict,
   inferBookingMode,
+  isAllowedDurationHours,
   resolveBookingPolicy,
 } from '../availability/booking-policy.util';
 import { recordPendingCompanionCallSignal } from '../sessions/call-ice.util';
@@ -379,8 +382,12 @@ export class InternalService {
     }
 
     const bundle = await this.masterData?.getBundle?.().catch(() => null);
-    const days = Math.min(Math.max(Math.round(Number(query?.days) || 7), 1), 14);
-    const busy = await this.readBusyWindows([id], query?.startDate, days, bundle);
+    const policy = resolveBookingPolicy(bundle?.systemConfig);
+    const isBookNow = query?.bookingMode === 'book_now';
+    const days = isBookNow
+      ? 1
+      : Math.min(Math.max(Math.round(Number(query?.days) || policy.advanceWindowDays), 1), policy.advanceWindowDays);
+    const busy = await this.readBusyWindows([id], isBookNow ? undefined : query?.startDate, days, bundle);
     return this.buildAvailability(companion, bundle, busy.get(id) ?? [], { ...query, days });
   }
 
@@ -451,12 +458,30 @@ export class InternalService {
     companion: any, bundle: any, busyWindows: Array<{ startMs: number; endMs: number }>,
     query: { days?: number; startDate?: string; durationHours?: number; bookingMode?: string },
   ) {
-    const timeZone = 'Asia/Kolkata';
-    const daysCount = query.days ?? 7;
-    const durationMinutes = Math.min(Math.max(Math.round((Number(query.durationHours) || 1) * 60), 60), 480);
-    const now = new Date(Date.now());
-    const startYmd = normalizeDateToYmd(query.startDate, timeZone) || normalizeDateToYmd(now, timeZone)!;
     const bookingPolicy = resolveBookingPolicy(bundle?.systemConfig);
+    const timeZone = bookingPolicy.timezone || 'Asia/Kolkata';
+    const requestedMode: 'book_now' | 'scheduled' | undefined =
+      query.bookingMode === 'book_now' || query.bookingMode === 'scheduled'
+        ? query.bookingMode
+        : undefined;
+    const isBookNow = requestedMode === 'book_now';
+    const requestedDurationHrs =
+      query.durationHours !== undefined && query.durationHours !== null ? Number(query.durationHours) : 1;
+    if (!Number.isFinite(requestedDurationHrs) || !isAllowedDurationHours(requestedDurationHrs, bookingPolicy)) {
+      throw new BadRequestException(
+        `Duration must be one of: ${(bookingPolicy.durationOptionsHours || [1, 2, 3]).join(', ')} hour(s).`,
+      );
+    }
+    const durationMinutes = Math.round(requestedDurationHrs * 60);
+    const now = new Date(Date.now());
+    const nowMs = now.getTime();
+    const todayYmd = normalizeDateToYmd(now, timeZone)!;
+    const todayIdx = getLocalCalendarDayIndex(now, timeZone);
+    const requestedStartYmd = normalizeDateToYmd(query.startDate, timeZone);
+    const daysCount = isBookNow
+      ? 1
+      : Math.min(Math.max(Math.round(Number(query.days) || bookingPolicy.advanceWindowDays), 1), bookingPolicy.advanceWindowDays);
+    const startYmd = isBookNow ? todayYmd : requestedStartYmd || todayYmd;
     const gapMinutes = bookingPolicy.betweenSessionGapMinutes;
     const sysHours = bundle?.systemConfig?.serviceHours;
     const defaultStartMin = parseTimeLabelToMinutes(sysHours?.openTime) ?? 9 * 60;
@@ -472,18 +497,50 @@ export class InternalService {
 
     const hourlyRate = companion.hourlyRate === null || companion.hourlyRate === undefined ? null : Number(companion.hourlyRate);
     const hasBookableRate = hourlyRate !== null && Number.isFinite(hourlyRate) && hourlyRate > 0;
+    const isOnlineNow = isCompanionCurrentlyOnline(companion, now);
+
+    type AvailabilityReasonCode =
+      | 'OFFLINE'
+      | 'VACATION'
+      | 'BUSY'
+      | 'NO_NEAR_SLOT'
+      | 'CLOSED'
+      | 'MISSING_GPS'
+      | 'OUT_OF_AREA'
+      | 'STALE_SLOT';
 
     const daysResult: Array<{
       date: string;
       dayName: string;
       status: 'available' | 'vacation' | 'blocked_date' | 'day_off' | 'offline' | 'unscheduled_default' | 'no_slots';
       reason?: string;
-      slots: Array<{ time: string; isoStart: string; available: boolean; reason?: string }>;
+      reasonCode?: AvailabilityReasonCode;
+      slots: Array<{
+        slotId: string;
+        time: string;
+        isoStart: string;
+        isoEnd: string;
+        available: boolean;
+        reason?: string;
+        reasonCode?: AvailabilityReasonCode;
+      }>;
     }> = [];
 
     for (let i = 0; i < daysCount; i += 1) {
       const ymd = addDaysYmd(startYmd, i);
       const dayName = getDayShortInTimeZone(ymd, timeZone);
+
+      if (isBookNow && requestedStartYmd && requestedStartYmd !== todayYmd) {
+        daysResult.push({
+          date: todayYmd,
+          dayName: getDayShortInTimeZone(todayYmd, timeZone),
+          status: 'no_slots',
+          reason: 'Book Now is available for today only. Use Schedule Later for upcoming dates.',
+          reasonCode: 'NO_NEAR_SLOT',
+          slots: [],
+        });
+        break;
+      }
 
       if (!hasBookableRate) {
         daysResult.push({
@@ -491,6 +548,7 @@ export class InternalService {
           dayName,
           status: 'offline',
           reason: 'Companion pricing is not published yet.',
+          reasonCode: 'CLOSED',
           slots: [],
         });
         continue;
@@ -507,10 +565,25 @@ export class InternalService {
             reason: vacation.returnOn
               ? `Companion is on vacation until ${vacation.returnOn}.`
               : 'Companion is currently on vacation.',
+            reasonCode: 'VACATION',
             slots: [],
           });
           continue;
         }
+      }
+
+      // Book Now strictly requires companion to be genuinely online right now,
+      // even when a recurring weekly schedule exists.
+      if (isBookNow && !isOnlineNow) {
+        daysResult.push({
+          date: ymd,
+          dayName,
+          status: 'offline',
+          reason: 'Companion is currently offline for Book Now requests.',
+          reasonCode: 'OFFLINE',
+          slots: [],
+        });
+        continue;
       }
 
       const fullDayOverride = dateOverrides.find((ov: any) => {
@@ -525,6 +598,7 @@ export class InternalService {
           dayName,
           status: 'blocked_date',
           reason: 'Companion marked this date unavailable.',
+          reasonCode: 'CLOSED',
           slots: [],
         });
         continue;
@@ -570,6 +644,7 @@ export class InternalService {
               dayName,
               status: 'day_off',
               reason: `Not scheduled on ${dayName}.`,
+              reasonCode: 'CLOSED',
               slots: [],
             });
             continue;
@@ -581,12 +656,13 @@ export class InternalService {
           }
         }
       } else if (windows.length === 0) {
-        if (!isCompanionCurrentlyOnline(companion, now)) {
+        if (!isOnlineNow) {
           daysResult.push({
             date: ymd,
             dayName,
             status: 'offline',
             reason: 'Companion is currently offline.',
+            reasonCode: 'OFFLINE',
             slots: [],
           });
           continue;
@@ -602,15 +678,38 @@ export class InternalService {
           dayName,
           status: 'no_slots',
           reason: `No valid time window published for ${dayName}.`,
+          reasonCode: 'CLOSED',
           slots: [],
         });
         continue;
       }
 
+      const stepMinutes = isBookNow ? 15 : 60;
+      const minCutLeadBookNow =
+        bookingPolicy.minAcceptWindowMinutes +
+        bookingPolicy.bookNowPayHoldMinutes +
+        bookingPolicy.travelPrepMinutes;
+      const effectiveBookNowLeadMin = Math.max(
+        bookingPolicy.bookNowLeadMinutes ?? DEFAULT_BOOKING_POLICY.bookNowLeadMinutes!,
+        minCutLeadBookNow,
+      );
+      const bookNowMinStartMs = nowMs + effectiveBookNowLeadMin * 60_000;
+      const bookNowMaxStartMs = nowMs + bookingPolicy.bookNowMaxHoursAway * 3_600_000;
+
       const candidateMinutes = new Set<number>();
       for (const win of windows) {
-        const firstHour = Math.ceil(win.startMin / 60) * 60;
-        for (let m = firstHour; m + durationMinutes <= win.endMin; m += 60) {
+        const firstStep = Math.ceil(win.startMin / stepMinutes) * stepMinutes;
+        for (let m = firstStep; m + durationMinutes <= win.endMin; m += stepMinutes) {
+          if (isBookNow) {
+            const candidateStart = buildIstInstant(ymd, m, timeZone);
+            const candidateMs = candidateStart.getTime();
+            const candidateEndCheck = new Date(candidateMs + durationMinutes * 60_000 - 1);
+            if (getLocalCalendarDayIndex(candidateStart, timeZone) !== todayIdx) continue;
+            if (bookingPolicy.allowCrossMidnightEnd !== true && getLocalCalendarDayIndex(candidateEndCheck, timeZone) !== todayIdx) {
+              continue;
+            }
+            if (candidateMs < bookNowMinStartMs || candidateMs > bookNowMaxStartMs) continue;
+          }
           candidateMinutes.add(m);
         }
       }
@@ -619,47 +718,111 @@ export class InternalService {
       const slots = sortedMins.map((startMin) => {
         const time = formatMinutesToTimeLabel(startMin);
         const startInstant = buildIstInstant(ymd, startMin, timeZone);
+        const endInstant = new Date(startInstant.getTime() + durationMinutes * 60 * 1000);
         const slotStartMs = startInstant.getTime();
-        const slotEndMs = slotStartMs + durationMinutes * 60 * 1000;
+        const slotEndMs = endInstant.getTime();
+        const slotId = `${companion.id}:${ymd}:${startMin}:${durationMinutes}`;
 
-        const mode = inferBookingMode(startInstant, now, query.bookingMode, bookingPolicy.bookNowMaxHoursAway);
+        const mode = inferBookingMode(startInstant, now, requestedMode, bookingPolicy.bookNowMaxHoursAway);
         const hold = getPaymentHoldMinutesForMode(startInstant, now, mode, bookingPolicy);
-        const lead = bookingPolicy.minAcceptWindowMinutes + hold + bookingPolicy.travelPrepMinutes;
-        if (slotStartMs < now.getTime() + lead * 60000) {
-          return { time, isoStart: startInstant.toISOString(), available: false, reason: 'Past or too soon' };
+        const minCutLead = bookingPolicy.minAcceptWindowMinutes + hold + bookingPolicy.travelPrepMinutes;
+        const lead =
+          mode === 'book_now'
+            ? Math.max(bookingPolicy.bookNowLeadMinutes ?? DEFAULT_BOOKING_POLICY.bookNowLeadMinutes!, minCutLead)
+            : minCutLead;
+        if (slotStartMs < nowMs + lead * 60000) {
+          return {
+            slotId,
+            time,
+            isoStart: startInstant.toISOString(),
+            isoEnd: endInstant.toISOString(),
+            available: false,
+            reason: 'Past or too soon',
+            reasonCode: 'NO_NEAR_SLOT' as AvailabilityReasonCode,
+          };
         }
         const blockedByOverride = partialOverrides.some(
           (ov) => startMin < ov.endMin && startMin + durationMinutes > ov.startMin,
         );
         if (blockedByOverride) {
-          return { time, isoStart: startInstant.toISOString(), available: false, reason: 'Companion unavailable' };
+          return {
+            slotId,
+            time,
+            isoStart: startInstant.toISOString(),
+            isoEnd: endInstant.toISOString(),
+            available: false,
+            reason: 'Companion unavailable',
+            reasonCode: 'CLOSED' as AvailabilityReasonCode,
+          };
         }
         const blockedByBooking = busyWindows.some((bw) =>
           hasSessionGapConflict(slotStartMs, slotEndMs, bw.startMs, bw.endMs, gapMinutes),
         );
         if (blockedByBooking) {
-          return { time, isoStart: startInstant.toISOString(), available: false, reason: 'Already booked' };
+          return {
+            slotId,
+            time,
+            isoStart: startInstant.toISOString(),
+            isoEnd: endInstant.toISOString(),
+            available: false,
+            reason: 'Already booked',
+            reasonCode: 'BUSY' as AvailabilityReasonCode,
+          };
         }
-        return { time, isoStart: startInstant.toISOString(), available: true };
+        return {
+          slotId,
+          time,
+          isoStart: startInstant.toISOString(),
+          isoEnd: endInstant.toISOString(),
+          available: true,
+        };
       });
 
       const anyAvailable = slots.some((s) => s.available);
+      const dayReasonCode: AvailabilityReasonCode | undefined = anyAvailable
+        ? undefined
+        : slots.length > 0 && slots.every((s) => s.reasonCode === 'BUSY')
+          ? 'BUSY'
+          : isBookNow
+            ? 'NO_NEAR_SLOT'
+            : slots.length > 0 && slots.some((s) => s.reasonCode === 'CLOSED')
+              ? 'CLOSED'
+              : 'NO_NEAR_SLOT';
       daysResult.push({
         date: ymd,
         dayName,
         status: anyAvailable ? status : 'no_slots',
-        reason: anyAvailable ? reason : reason || 'All slots on this date are booked or past.',
+        reason: anyAvailable
+          ? reason
+          : isBookNow
+            ? 'No instant availability today within the next window.'
+            : reason || 'All slots on this date are booked or past.',
+        ...(dayReasonCode ? { reasonCode: dayReasonCode } : {}),
         slots,
       });
     }
 
+    const nextAvailableSlot = daysResult
+      .flatMap((d) => d.slots)
+      .find((s) => s.available);
+    const overallReasonCode: AvailabilityReasonCode | undefined = nextAvailableSlot
+      ? undefined
+      : daysResult[0]?.reasonCode || (isBookNow ? 'NO_NEAR_SLOT' : 'CLOSED');
+
     return {
       companionId: companion.id,
+      serverTime: now.toISOString(),
+      timezone: timeZone,
       timeZone,
+      policyVersion: bookingPolicy.policyVersion || BOOKING_POLICY_VERSION,
+      bookingMode: requestedMode ?? null,
+      durationHours: requestedDurationHrs,
       schedulePublished: hasWeeklySchedule || customSlots.length > 0,
-      isAvailable: isCompanionCurrentlyOnline(companion, now),
+      isAvailable: isOnlineNow,
       hourlyRate,
       sessionDuration: companion.sessionDuration,
+      nextAvailableStart: nextAvailableSlot?.isoStart ?? null,
+      ...(overallReasonCode ? { reasonCode: overallReasonCode } : {}),
       vacationMode: vacation?.enabled
         ? { enabled: true, awayFrom: vacation.awayFrom || null, returnOn: vacation.returnOn || null }
         : { enabled: false },

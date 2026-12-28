@@ -130,7 +130,9 @@ export class AuthService {
     if (this.config.get<string>('MSG91_WIDGET_ENABLED') !== 'true') {
       throw new ServiceUnavailableException('SMS verification is currently unavailable.');
     }
-    await verifyMsg91WidgetPhone(dto.phone, dto.accessToken, this.config.get<string>('MSG91_AUTHKEY'));
+    const authKey =
+      this.config.get<string>('MSG91_AUTHKEY') || this.config.get<string>('MSG91_AUTH_KEY');
+    await verifyMsg91WidgetPhone(dto.phone, dto.accessToken, authKey);
     return this.completeVerifiedPhoneLogin(dto);
   }
 
