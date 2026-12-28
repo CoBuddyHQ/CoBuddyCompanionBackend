@@ -129,7 +129,7 @@ describe('InternalService public profile contract', () => {
       };
       const service = new InternalService(prisma as any, {} as any);
       const res = await service.getCompanionAvailability('comp-shyam', {
-        startDate: '2026-12-17', // Thursday -> Sat is 2026-12-19, Vacation is 20-21, blocked override is 26
+        startDate: '2026-12-17', // Thursday -> Sat is 2026-12-19, Vacation is 20-21; days clamped to 7
         days: 10,
         durationHours: 1,
       });
@@ -137,8 +137,8 @@ describe('InternalService public profile contract', () => {
       const thu = res.days.find((d) => d.date === '2026-12-17');
       const satBooked = res.days.find((d) => d.date === '2026-12-19');
       const vacDay = res.days.find((d) => d.date === '2026-12-20');
-      const blockedDay = res.days.find((d) => d.date === '2026-12-26');
 
+      expect(res.days).toHaveLength(7);
       expect(thu?.status).toBe('day_off');
       expect(satBooked?.status).toBe('available');
       const slot10am = satBooked?.slots.find((s) => s.time === '10:00 AM');
@@ -149,6 +149,13 @@ describe('InternalService public profile contract', () => {
       const slot12pm = satBooked?.slots.find((s) => s.time === '12:00 PM');
       expect(slot12pm?.available).toBe(true);
       expect(vacDay?.status).toBe('vacation');
+
+      const blockedRes = await service.getCompanionAvailability('comp-shyam', {
+        startDate: '2026-12-26',
+        days: 1,
+        durationHours: 1,
+      });
+      const blockedDay = blockedRes.days.find((d) => d.date === '2026-12-26');
       expect(blockedDay?.status).toBe('blocked_date');
     } finally {
       jest.useRealTimers();
