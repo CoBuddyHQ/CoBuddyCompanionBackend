@@ -23,6 +23,7 @@ import {
   inferBookingMode,
   isAllowedDurationHours,
 } from '../availability/booking-policy.util';
+import { calculateExactHaversineKm, isValidNonZeroLatLng } from '../maps/geo.util';
 
 @Injectable()
 export class RequestsService {
@@ -322,6 +323,7 @@ export class RequestsService {
         lastActiveAt: true,
         vacationMode: { select: { enabled: true } },
         hourlyRate: true,
+        travelRadius: true,
         city: true,
         workPreferences: true,
         categories: { select: { category: true } },
@@ -416,6 +418,92 @@ export class RequestsService {
     const hourlyRate = companion.hourlyRate === null ? 0 : Number(companion.hourlyRate);
     if (!Number.isFinite(hourlyRate) || hourlyRate <= 0) {
       throw new BadRequestException('Companion has no published positive rate.');
+    }
+
+    // P0-06: Validate server-issued slotId format/match when supplied.
+    if (dto.slotId) {
+      const parts = String(dto.slotId).split(':');
+      if (parts.length !== 4 || parts[0] !== dto.companionId) {
+        throw new BadRequestException({
+          message: 'Selected slot identifier is invalid for this companion.',
+          code: 'SLOT_EXPIRED',
+        });
+      }
+      const [, slotYmd, slotStartMinStr, slotDurMinStr] = parts;
+      const slotStartMin = Number(slotStartMinStr);
+      const slotDurMin = Number(slotDurMinStr);
+      if (
+        !Number.isFinite(slotStartMin) ||
+        !Number.isFinite(slotDurMin) ||
+        Math.round(requestedDurationHours * 60) !== slotDurMin
+      ) {
+        throw new BadRequestException({
+          message: 'Selected slot duration no longer matches this request.',
+          code: 'SLOT_EXPIRED',
+        });
+      }
+      const expectedStart = buildIstInstant(slotYmd, slotStartMin, policy.timezone);
+      if (Math.abs(expectedStart.getTime() - proposedStart.getTime()) > 60_000) {
+        throw new ConflictException({
+          message: 'Selected slot timestamp does not match the requested booking time.',
+          code: 'SLOT_EXPIRED',
+        });
+      }
+    }
+
+    // P0-03: Revalidate approved venue coordinates against companion eligible location + travelRadius.
+    if (isValidNonZeroLatLng(dto.venueLat, dto.venueLng)) {
+      const wp =
+        companion.workPreferences && typeof companion.workPreferences === 'object' && !Array.isArray(companion.workPreferences)
+          ? (companion.workPreferences as Record<string, any>)
+          : {};
+      const liveLoc = wp.liveLocation;
+      const liveLocMs = liveLoc?.updatedAt ? new Date(liveLoc.updatedAt).getTime() : NaN;
+      const rawAccuracy = Number(liveLoc?.accuracyMeters ?? liveLoc?.accuracy);
+      const hasAcceptableAccuracy =
+        liveLoc?.accuracyMeters === undefined && liveLoc?.accuracy === undefined
+          ? true
+          : Number.isFinite(rawAccuracy) && rawAccuracy > 0 && rawAccuracy <= 500;
+      const hasFreshGps =
+        bookingMode === 'book_now' &&
+        liveLoc?.consentGranted === true &&
+        isValidNonZeroLatLng(liveLoc?.latitude, liveLoc?.longitude) &&
+        Number.isFinite(liveLocMs) &&
+        now.getTime() - liveLocMs >= -120_000 &&
+        now.getTime() - liveLocMs < 30 * 60_000 &&
+        hasAcceptableAccuracy;
+      const refCoords = hasFreshGps
+        ? { lat: Number(liveLoc.latitude), lng: Number(liveLoc.longitude) }
+        : bookingMode === 'scheduled' &&
+            isValidNonZeroLatLng(wp.serviceCenter?.latitude, wp.serviceCenter?.longitude)
+          ? { lat: Number(wp.serviceCenter.latitude), lng: Number(wp.serviceCenter.longitude) }
+          : null;
+      const travelLimitKm =
+        typeof (companion as any).travelRadius === 'number' && (companion as any).travelRadius > 0
+          ? Math.max(1, Number((companion as any).travelRadius))
+          : 10;
+      if (refCoords) {
+        const venueDistanceKm = calculateExactHaversineKm(
+          refCoords.lat,
+          refCoords.lng,
+          Number(dto.venueLat),
+          Number(dto.venueLng),
+        );
+        if (venueDistanceKm > travelLimitKm) {
+          throw new ConflictException({
+            message: `Selected venue is outside this companion's ${travelLimitKm} km travel radius. Please choose a closer public venue.`,
+            code: 'OUT_OF_AREA',
+          });
+        }
+      } else if (bookingMode === 'book_now') {
+        throw new ConflictException({
+          message:
+            liveLoc?.consentGranted === false
+              ? 'Companion location sharing is disabled for Book Now requests.'
+              : 'Companion live location is unavailable or stale for Book Now requests.',
+          code: liveLoc?.consentGranted === false ? 'LOCATION_PERMISSION_DENIED' : 'GPS_STALE',
+        });
+      }
     }
 
     const gapMinutes = policy.betweenSessionGapMinutes;

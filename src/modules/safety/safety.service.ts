@@ -105,15 +105,15 @@ export class SafetyService {
     // Create an Admin-visible database notification
     await this.dispatchSafetyAlert(companionId, sessionId, lat ?? null, lng ?? null);
 
-    // Create an in-app notification so the companion sees confirmation
+    // Create an in-app notification so the companion sees accurate dispatch status.
     await this.prisma.notification.create({
       data: {
         companionId,
         type: 'system',
-        title: '🚨 Emergency SOS Dispatched',
+        title: adminDispatched ? '🚨 SOS Dispatched to Safety Team' : '⚠️ SOS Recorded Locally',
         body: adminDispatched
-          ? 'Your SOS was recorded and dispatched to CoBuddy Safety Dispatch.'
-          : 'Your SOS was recorded locally.',
+          ? 'Your SOS was recorded and delivered to CoBuddy Safety Dispatch. External trusted contacts are not automatically notified yet.'
+          : 'Your SOS was recorded locally only. Admin dispatch and trusted-contact notifications were not confirmed — call 112 in an immediate emergency.',
       },
     }).catch(() => null);
 

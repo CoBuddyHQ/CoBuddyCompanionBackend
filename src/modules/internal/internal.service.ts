@@ -23,7 +23,11 @@ import {
   resolveBookingPolicy,
 } from '../availability/booking-policy.util';
 import { recordPendingCompanionCallSignal } from '../sessions/call-ice.util';
-import { calculateHaversineKm as computeHaversineKm } from '../maps/geo.util';
+import {
+  calculateExactHaversineKm,
+  calculateHaversineKm as computeHaversineKm,
+  isValidNonZeroLatLng,
+} from '../maps/geo.util';
 import {
   addDaysYmd,
   buildCompanionServicesAndPricing,
@@ -202,12 +206,7 @@ export class InternalService {
       !isScheduledMode &&
       customerLat !== undefined &&
       customerLng !== undefined &&
-      Number.isFinite(customerLat) &&
-      Number.isFinite(customerLng) &&
-      customerLat >= -90 &&
-      customerLat <= 90 &&
-      customerLng >= -180 &&
-      customerLng <= 180;
+      isValidNonZeroLatLng(customerLat, customerLng);
     const requestedMaxDistance =
       !isScheduledMode &&
       query.maxDistance !== undefined &&
@@ -215,10 +214,22 @@ export class InternalService {
       Number(query.maxDistance) > 0
         ? Number(query.maxDistance)
         : undefined;
-    // Book Now defaults to a 5 km nearby radius whenever customer coordinates are provided.
+    // P0-01: Book Now requires valid location context — never return unrestricted global results.
+    if (!isScheduledMode && !hasCustomerCoords) {
+      return {
+        companions: [],
+        total: 0,
+        page,
+        limit,
+        totalPages: 1,
+        reasonCode: 'GPS_REQUIRED',
+        message: 'Enable location or select a public venue to find nearby companions.',
+      };
+    }
+    // Book Now defaults to 5 km and enforces server-side cap (max 10 km).
     const maxDistanceFilter =
       !isScheduledMode && hasCustomerCoords
-        ? (requestedMaxDistance ?? 5)
+        ? Math.min(10, Math.max(1, requestedMaxDistance ?? 5))
         : requestedMaxDistance;
 
     const bundle = await this.masterData?.getBundle?.().catch(() => null);
@@ -262,34 +273,40 @@ export class InternalService {
     );
 
     const busy = await this.readBusyWindows(searchable.map(c => c.id), undefined, 7, bundle);
-    let sanitized = searchable.map((c) =>
-      this.sanitizeCompanionPublic(
+    let sanitizedWithExact: Array<{ publicItem: any; exactDistKm: number | null }> = searchable.map((c) => {
+      const exactDistKm = !isScheduledMode && hasCustomerCoords
+        ? this.computeExactCompanionDistanceKm(c, customerLat!, customerLng!, now, true)
+        : null;
+      const publicItem = this.sanitizeCompanionPublic(
         c,
         bundle,
         hasCustomerCoords ? { lat: customerLat!, lng: customerLng! } : undefined,
         busy.get(c.id),
-      ),
-    );
+        !isScheduledMode,
+      );
+      return { publicItem, exactDistKm };
+    });
 
     if (shouldFilterDistanceInMemory && maxDistanceFilter !== undefined) {
-      sanitized = sanitized
-        .filter((item: any) => {
-          if (typeof item.distanceKm !== 'number' || !Number.isFinite(item.distanceKm)) return false;
+      // P0-02: Filter and sort by UNROUNDED distance BEFORE rounding for display.
+      sanitizedWithExact = sanitizedWithExact
+        .filter(({ publicItem, exactDistKm }) => {
+          if (typeof exactDistKm !== 'number' || !Number.isFinite(exactDistKm)) return false;
           const radiusLimit =
-            typeof item.travelRadius === 'number' && item.travelRadius > 0
-              ? Math.max(1, item.travelRadius)
+            typeof publicItem.travelRadius === 'number' && publicItem.travelRadius > 0
+              ? Math.max(1, publicItem.travelRadius)
               : maxDistanceFilter;
-          return item.distanceKm <= maxDistanceFilter && item.distanceKm <= radiusLimit;
+          return exactDistKm <= maxDistanceFilter && exactDistKm <= radiusLimit;
         })
-        .sort((a: any, b: any) => {
-          const distDiff = (a.approximateDistanceKm ?? a.distanceKm ?? 9999) - (b.approximateDistanceKm ?? b.distanceKm ?? 9999);
+        .sort((a, b) => {
+          const distDiff = (a.exactDistKm ?? 9999) - (b.exactDistKm ?? 9999);
           if (distDiff !== 0) return distDiff;
-          const ratingDiff = (Number(b.rating) || 0) - (Number(a.rating) || 0);
+          const ratingDiff = (Number(b.publicItem.rating) || 0) - (Number(a.publicItem.rating) || 0);
           if (ratingDiff !== 0) return ratingDiff;
-          return (Number(a.hourlyRate) || Number.MAX_SAFE_INTEGER) - (Number(b.hourlyRate) || Number.MAX_SAFE_INTEGER);
+          return (Number(a.publicItem.hourlyRate) || Number.MAX_SAFE_INTEGER) - (Number(b.publicItem.hourlyRate) || Number.MAX_SAFE_INTEGER);
         });
-      const matchedTotal = sanitized.length;
-      const sliced = sanitized.slice(skip, skip + limit);
+      const matchedTotal = sanitizedWithExact.length;
+      const sliced = sanitizedWithExact.slice(skip, skip + limit).map((e) => e.publicItem);
       return {
         companions: sliced,
         total: matchedTotal,
@@ -298,6 +315,8 @@ export class InternalService {
         totalPages: Math.max(1, Math.ceil(matchedTotal / limit)),
       };
     }
+
+    const sanitized = sanitizedWithExact.map((e) => e.publicItem);
 
     return {
       companions: sanitized,
@@ -484,8 +503,10 @@ export class InternalService {
     const startYmd = isBookNow ? todayYmd : requestedStartYmd || todayYmd;
     const gapMinutes = bookingPolicy.betweenSessionGapMinutes;
     const sysHours = bundle?.systemConfig?.serviceHours;
-    const defaultStartMin = parseTimeLabelToMinutes(sysHours?.openTime) ?? 9 * 60;
-    const defaultEndMin = parseTimeLabelToMinutes(sysHours?.closeTime) ?? 21 * 60;
+    const adminOpenMin = parseTimeLabelToMinutes(sysHours?.openTime);
+    const adminCloseMin = parseTimeLabelToMinutes(sysHours?.closeTime);
+    const hasValidAdminServiceHours =
+      adminOpenMin !== null && adminCloseMin !== null && adminCloseMin > adminOpenMin;
 
     const weeklySchedules = orderWeeklySchedules(companion.weeklySchedules || []);
     const hasWeeklySchedule = weeklySchedules.length > 0;
@@ -656,28 +677,34 @@ export class InternalService {
           }
         }
       } else if (windows.length === 0) {
-        if (!isOnlineNow) {
-          daysResult.push({
-            date: ymd,
-            dayName,
-            status: 'offline',
-            reason: 'Companion is currently offline.',
-            reasonCode: 'OFFLINE',
-            slots: [],
-          });
-          continue;
-        }
-        status = 'unscheduled_default';
-        reason = 'Recurring schedule not published; requests remain subject to companion acceptance.';
-        windows.push({ startMin: defaultStartMin, endMin: defaultEndMin });
-      }
-
-      if (windows.length === 0) {
+        // P0-04: Never fabricate default 9 AM–9 PM slots when no availability is published.
         daysResult.push({
           date: ymd,
           dayName,
           status: 'no_slots',
-          reason: `No valid time window published for ${dayName}.`,
+          reason: 'Companion has not published availability.',
+          reasonCode: 'CLOSED',
+          slots: [],
+        });
+        continue;
+      }
+
+      // P0-04: Intersect published Companion hours with Admin service hours when configured.
+      const effectiveWindows = hasValidAdminServiceHours
+        ? windows
+            .map((w) => ({
+              startMin: Math.max(w.startMin, adminOpenMin!),
+              endMin: Math.min(w.endMin, adminCloseMin!),
+            }))
+            .filter((w) => w.endMin > w.startMin)
+        : windows;
+
+      if (effectiveWindows.length === 0) {
+        daysResult.push({
+          date: ymd,
+          dayName,
+          status: 'no_slots',
+          reason: `No valid time window within service hours for ${dayName}.`,
           reasonCode: 'CLOSED',
           slots: [],
         });
@@ -697,18 +724,21 @@ export class InternalService {
       const bookNowMaxStartMs = nowMs + bookingPolicy.bookNowMaxHoursAway * 3_600_000;
 
       const candidateMinutes = new Set<number>();
-      for (const win of windows) {
+      for (const win of effectiveWindows) {
         const firstStep = Math.ceil(win.startMin / stepMinutes) * stepMinutes;
         for (let m = firstStep; m + durationMinutes <= win.endMin; m += stepMinutes) {
+          const candidateStart = buildIstInstant(ymd, m, timeZone);
+          const candidateMs = candidateStart.getTime();
           if (isBookNow) {
-            const candidateStart = buildIstInstant(ymd, m, timeZone);
-            const candidateMs = candidateStart.getTime();
             const candidateEndCheck = new Date(candidateMs + durationMinutes * 60_000 - 1);
             if (getLocalCalendarDayIndex(candidateStart, timeZone) !== todayIdx) continue;
             if (bookingPolicy.allowCrossMidnightEnd !== true && getLocalCalendarDayIndex(candidateEndCheck, timeZone) !== todayIdx) {
               continue;
             }
             if (candidateMs < bookNowMinStartMs || candidateMs > bookNowMaxStartMs) continue;
+          } else if (requestedMode === 'scheduled' && getLocalCalendarDayIndex(candidateStart, timeZone) === todayIdx) {
+            // Phase 1 separation: today's Scheduled slots must start strictly AFTER the Book Now window.
+            if (candidateMs <= bookNowMaxStartMs) continue;
           }
           candidateMinutes.add(m);
         }
@@ -940,11 +970,66 @@ export class InternalService {
     return Number(computeHaversineKm(lat1, lng1, lat2, lng2).toFixed(1));
   }
 
+  private resolveEligibleLocationCoords(
+    c: any,
+    now: Date,
+    requireFreshLiveGps: boolean,
+  ): { lat: number; lng: number; source: 'live_gps' | 'service_area_center' } | null {
+    const wp =
+      c?.workPreferences && typeof c.workPreferences === 'object' && !Array.isArray(c.workPreferences)
+        ? (c.workPreferences as Record<string, any>)
+        : {};
+    const onlineNow = getCompanionUnavailableReason(c) === null;
+    const liveLoc = wp.liveLocation;
+    const liveLocMs = liveLoc?.updatedAt ? new Date(liveLoc.updatedAt).getTime() : NaN;
+    const rawAccuracy = Number(liveLoc?.accuracyMeters ?? liveLoc?.accuracy);
+    const hasAcceptableAccuracy =
+      liveLoc?.accuracyMeters === undefined && liveLoc?.accuracy === undefined
+        ? true
+        : Number.isFinite(rawAccuracy) && rawAccuracy > 0 && rawAccuracy <= 500;
+    const ageMs = now.getTime() - liveLocMs;
+    const hasFreshLiveGps =
+      onlineNow &&
+      liveLoc?.consentGranted === true &&
+      isValidNonZeroLatLng(liveLoc?.latitude, liveLoc?.longitude) &&
+      Number.isFinite(liveLocMs) &&
+      ageMs >= -120_000 &&
+      ageMs < 30 * 60_000 &&
+      hasAcceptableAccuracy;
+    if (hasFreshLiveGps) {
+      return { lat: Number(liveLoc.latitude), lng: Number(liveLoc.longitude), source: 'live_gps' };
+    }
+    if (requireFreshLiveGps) {
+      return null;
+    }
+    if (isValidNonZeroLatLng(wp.serviceCenter?.latitude, wp.serviceCenter?.longitude)) {
+      return {
+        lat: Number(wp.serviceCenter.latitude),
+        lng: Number(wp.serviceCenter.longitude),
+        source: 'service_area_center',
+      };
+    }
+    return null;
+  }
+
+  private computeExactCompanionDistanceKm(
+    c: any,
+    customerLat: number,
+    customerLng: number,
+    now: Date,
+    requireFreshLiveGps: boolean,
+  ): number | null {
+    const src = this.resolveEligibleLocationCoords(c, now, requireFreshLiveGps);
+    if (!src) return null;
+    return calculateExactHaversineKm(customerLat, customerLng, src.lat, src.lng);
+  }
+
   private sanitizeCompanionPublic(
     c: any,
     masterBundle?: any,
     customerCoords?: { lat: number; lng: number },
     busyWindows: Array<{ startMs: number; endMs: number }> = [],
+    requireFreshLiveGps = false,
   ) {
     const hourlyRate = c.hourlyRate === null || c.hourlyRate === undefined ? null : Number(c.hourlyRate);
     const validHourlyRate = hourlyRate !== null && Number.isFinite(hourlyRate) && hourlyRate > 0 ? hourlyRate : null;
@@ -1068,20 +1153,7 @@ export class InternalService {
             : !hasUpcomingScheduledSlots
               ? 'no_upcoming_slots'
               : unavailableReason;
-    const liveLoc = wp.liveLocation;
-    const liveLocMs = liveLoc?.updatedAt ? new Date(liveLoc.updatedAt).getTime() : NaN;
-    const hasFreshLiveGps =
-      onlineNow &&
-      liveLoc?.consentGranted === true &&
-      typeof liveLoc?.latitude === 'number' &&
-      typeof liveLoc?.longitude === 'number' &&
-      Number.isFinite(liveLocMs) &&
-      Date.now() - liveLocMs < 30 * 60_000;
-    const distSourceCoords = hasFreshLiveGps
-      ? { lat: Number(liveLoc.latitude), lng: Number(liveLoc.longitude), source: 'live_gps' as const }
-      : typeof wp.serviceCenter?.latitude === 'number' && typeof wp.serviceCenter?.longitude === 'number'
-        ? { lat: Number(wp.serviceCenter.latitude), lng: Number(wp.serviceCenter.longitude), source: 'service_area_center' as const }
-        : null;
+    const distSourceCoords = this.resolveEligibleLocationCoords(c, new Date(), requireFreshLiveGps);
     const lastActive = onlineNow
       ? 'Online'
       : effectiveUnavailableReason === 'vacation_mode'

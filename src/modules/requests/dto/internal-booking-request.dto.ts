@@ -77,6 +77,26 @@ export class CreateInternalBookingRequestDto {
   @IsString()
   venueLandmark?: string;
 
+  @IsOptional()
+  @IsNumber()
+  @Min(-90)
+  @Max(90)
+  venueLat?: number;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(-180)
+  @Max(180)
+  venueLng?: number;
+
+  @IsOptional()
+  @IsString()
+  slotId?: string;
+
+  @IsOptional()
+  @IsString()
+  policyVersion?: string;
+
   @IsDateString()
   proposedStart: string;
 
@@ -153,6 +173,26 @@ export class ModifyInternalBookingRequestDto {
   @IsOptional()
   @IsString()
   venueLandmark?: string;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(-90)
+  @Max(90)
+  venueLat?: number;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(-180)
+  @Max(180)
+  venueLng?: number;
+
+  @IsOptional()
+  @IsString()
+  slotId?: string;
+
+  @IsOptional()
+  @IsString()
+  policyVersion?: string;
 
   @IsOptional()
   @IsString()

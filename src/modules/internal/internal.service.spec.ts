@@ -270,10 +270,22 @@ describe('InternalService companion reactivation boundary', () => {
           {
             id: 'near-comp',
             displayName: 'Near Buddy',
+            accountStatus: 'active',
+            verificationStatus: 'approved',
+            isOnline: true,
+            isAvailable: true,
+            lastActiveAt: new Date(),
             hourlyRate: 700,
             travelRadius: 15,
             workPreferences: {
               serviceCenter: { latitude: 23.26, longitude: 77.42, label: 'Bhopal Center' },
+              liveLocation: {
+                latitude: 23.26,
+                longitude: 77.42,
+                updatedAt: new Date().toISOString(),
+                consentGranted: true,
+                accuracyMeters: 25,
+              },
             },
             settings: { showInSearch: true },
             categories: [],
@@ -285,10 +297,22 @@ describe('InternalService companion reactivation boundary', () => {
           {
             id: 'far-comp',
             displayName: 'Far Buddy',
+            accountStatus: 'active',
+            verificationStatus: 'approved',
+            isOnline: true,
+            isAvailable: true,
+            lastActiveAt: new Date(),
             hourlyRate: 800,
             travelRadius: 20,
             workPreferences: {
               serviceCenter: { latitude: 19.076, longitude: 72.8777, label: 'Mumbai' },
+              liveLocation: {
+                latitude: 19.076,
+                longitude: 72.8777,
+                updatedAt: new Date().toISOString(),
+                consentGranted: true,
+                accuracyMeters: 25,
+              },
             },
             settings: { showInSearch: true },
             categories: [],
@@ -390,11 +414,19 @@ describe('InternalService companion reactivation boundary', () => {
           {
             id: 'near-lower-rated',
             displayName: 'Near 4.2',
+            accountStatus: 'active',
+            verificationStatus: 'approved',
+            isOnline: true,
+            isAvailable: true,
+            lastActiveAt: new Date(),
             hourlyRate: 500,
             rating: 4.2,
             totalReviews: 10,
             travelRadius: 10,
-            workPreferences: { serviceCenter: { latitude: 23.26, longitude: 77.4126, label: 'Center' } },
+            workPreferences: {
+              serviceCenter: { latitude: 23.26, longitude: 77.4126, label: 'Center' },
+              liveLocation: { latitude: 23.26, longitude: 77.4126, updatedAt: new Date().toISOString(), consentGranted: true, accuracyMeters: 20 },
+            },
             settings: { showInSearch: true },
             categories: [],
             languages: [],
@@ -405,11 +437,19 @@ describe('InternalService companion reactivation boundary', () => {
           {
             id: 'near-top-rated',
             displayName: 'Near 4.9',
+            accountStatus: 'active',
+            verificationStatus: 'approved',
+            isOnline: true,
+            isAvailable: true,
+            lastActiveAt: new Date(),
             hourlyRate: 900,
             rating: 4.9,
             totalReviews: 10,
             travelRadius: 10,
-            workPreferences: { serviceCenter: { latitude: 23.2602, longitude: 77.4126, label: 'Center' } },
+            workPreferences: {
+              serviceCenter: { latitude: 23.26, longitude: 77.4126, label: 'Center' },
+              liveLocation: { latitude: 23.26, longitude: 77.4126, updatedAt: new Date().toISOString(), consentGranted: true, accuracyMeters: 20 },
+            },
             settings: { showInSearch: true },
             categories: [],
             languages: [],
@@ -420,11 +460,19 @@ describe('InternalService companion reactivation boundary', () => {
           {
             id: 'outside-default-5km',
             displayName: 'Far 8km',
+            accountStatus: 'active',
+            verificationStatus: 'approved',
+            isOnline: true,
+            isAvailable: true,
+            lastActiveAt: new Date(),
             hourlyRate: 400,
             rating: 5.0,
             totalReviews: 10,
             travelRadius: 15,
-            workPreferences: { serviceCenter: { latitude: 23.33, longitude: 77.4126, label: 'North' } },
+            workPreferences: {
+              serviceCenter: { latitude: 23.33, longitude: 77.4126, label: 'North' },
+              liveLocation: { latitude: 23.33, longitude: 77.4126, updatedAt: new Date().toISOString(), consentGranted: true, accuracyMeters: 20 },
+            },
             settings: { showInSearch: true },
             categories: [],
             languages: [],
@@ -449,7 +497,7 @@ describe('InternalService companion reactivation boundary', () => {
     ]);
     expect(result.companions[0].approximateDistanceKm).toBe(0.5);
     expect(result.companions[0].distanceLabel).toBe('~0.5 km away');
-    expect(result.companions[0].distanceSource).toBe('service_area_center');
+    expect(result.companions[0].distanceSource).toBe('live_gps');
   });
 
   it('prefers fresh consented live GPS over serviceCenter and falls back when stale, and honors acceptScheduledBookings=false', async () => {
@@ -537,7 +585,8 @@ describe('InternalService companion reactivation boundary', () => {
       lng: 77.4126,
     });
     expect(liveRes.companions.find((c: any) => c.id === 'fresh-gps-comp')?.distanceSource).toBe('live_gps');
-    expect(liveRes.companions.find((c: any) => c.id === 'stale-gps-comp')?.distanceSource).toBe('service_area_center');
+    // P0-01/GPS Rule: stale live GPS must NOT silently fall back to serviceCenter in Book Now!
+    expect(liveRes.companions.find((c: any) => c.id === 'stale-gps-comp')).toBeUndefined();
 
     const schedRes = await service.getCompanions({ bookingMode: 'scheduled' });
     expect(schedRes.companions.map((c: any) => c.id)).not.toContain('sched-paused');

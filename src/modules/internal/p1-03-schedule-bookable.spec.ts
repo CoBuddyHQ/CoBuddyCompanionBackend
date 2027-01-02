@@ -65,14 +65,23 @@ describe('P1 #03: Decouple Book Now online status from Schedule Later bookabilit
         makeBase(), null, [], { bookingMode, startDate: '2027-01-02', days: 1 },
       );
       jest.setSystemTime(new Date('2027-01-02T08:13:00+05:30'));
-      expect(offlineFirst('scheduled').days[0].slots[0].available).toBe(false);
+      // At 08:13 IST, 09:00 and 10:00 fall inside the Book Now window (<= 10:13 IST),
+      // so Scheduled mode strictly excludes them and begins at 11:00 AM with zero overlap.
+      const sched0813 = offlineFirst('scheduled');
+      expect(sched0813.days[0].slots.map((s: any) => s.time)).not.toContain('09:00 AM');
+      expect(sched0813.days[0].slots.map((s: any) => s.time)).not.toContain('10:00 AM');
+      expect(sched0813.days[0].slots[0].time).toBe('11:00 AM');
+      expect(sched0813.days[0].slots[0].available).toBe(true);
       // Offline companion cannot accept Book Now even with weekly schedule.
       const offlineNow = offlineFirst('book_now');
       expect(offlineNow.reasonCode).toBe('OFFLINE');
       expect(offlineNow.days[0].slots).toHaveLength(0);
 
+      // Scheduled exact cutoff on a future day / post-instant slot:
       jest.setSystemTime(new Date('2027-01-02T08:10:00+05:30'));
-      expect(offlineFirst('scheduled').days[0].slots[0].available).toBe(true);
+      const sched0810 = offlineFirst('scheduled');
+      expect(sched0810.days[0].slots[0].time).toBe('11:00 AM');
+      expect(sched0810.days[0].slots[0].available).toBe(true);
 
       // Online companion at 3:00 PM IST gets 15-min steps 4:00 PM .. 5:00 PM (and days.length === 1).
       const online = makeBase({
